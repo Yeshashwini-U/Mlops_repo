@@ -1,0 +1,4 @@
+-- FILE PURPOSE:
+-- Reads five original CSV files from the Bronze Volume.
+-- Cleans and standardizes source columns, including whitespace,
+-- province codes and FSA values. Creates five managed Silver Delta tables.

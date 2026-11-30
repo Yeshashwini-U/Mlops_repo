@@ -1,0 +1,4 @@
+-- FILE PURPOSE:
+-- Combines the required processed Geography datasets.
+-- Prepares the final store-level population output and selects
+-- the required Gold columns. Creates gold_store_population as a managed Delta table.

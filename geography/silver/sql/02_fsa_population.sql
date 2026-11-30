@@ -1,0 +1,4 @@
+-- FILE PURPOSE:
+-- Prepares FSA-level population information using cleaned Geography
+-- reference data. Performs the required population transformations
+-- and produces data for store population allocation.

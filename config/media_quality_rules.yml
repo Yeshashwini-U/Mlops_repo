@@ -1,0 +1,4 @@
+# FILE PURPOSE:
+# Defines common and platform-specific data quality rules,
+# error and warning classifications, quarantine criteria, outlier
+# thresholds and reconciliation tolerances.
