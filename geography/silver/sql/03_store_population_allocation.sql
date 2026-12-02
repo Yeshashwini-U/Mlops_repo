@@ -1,4 +1,0 @@
--- FILE PURPOSE:
--- Maps stores to their corresponding FSAs and applies population
--- allocation logic. Derives population values at store level
--- and prepares store-level population data.

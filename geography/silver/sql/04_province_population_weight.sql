@@ -1,4 +1,0 @@
--- FILE PURPOSE:
--- Calculates province-level population weights using processed
--- population information. Prepares weights for population allocation
--- and supports downstream Geography processing.
