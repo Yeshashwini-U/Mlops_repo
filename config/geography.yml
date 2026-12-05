@@ -1,4 +1,359 @@
-# FILE PURPOSE:
-# Stores configuration settings used by the Geography pipeline.
-# Provides configuration values required for Geography processing.
-# Specific settings are maintained in this YAML file.
+
+# ============================================================
+# SOBEYS MMM - GEOGRAPHY PIPELINE
+#
+# PURPOSE:
+# Orchestrate Geography data processing in Azure Databricks.
+#
+# Workflow:
+# 1. Detect source changes using SHA-256.
+# 2. Ingest only changed CSV files into Bronze.
+# 3. Recalculate all Silver tables when any source changes.
+# 4. Calculate province-level store weights in Gold.
+# 5. Publish final Gold Delta table to ADLS Gen2.
+# 6. Validate final Gold output.
+# 7. Update source hashes after successful validation.
+#
+# All Python notebook tasks execute directly from src/.
+# ============================================================
+
+bundle:
+  name: sobeys-mmm
+
+# ------------------------------------------------------------
+# CONFIGURATION VARIABLES
+# ------------------------------------------------------------
+
+variables:
+
+  cluster_id:
+    description: Existing Databricks cluster ID
+
+  catalog:
+    description: Unity Catalog name
+
+  province_path:
+    description: Source Province CSV location
+
+  city_path:
+    description: Source City CSV location
+
+  city_fsa_path:
+    description: Source City-FSA CSV location
+
+  store_master_path:
+    description: Source Store Master CSV location
+
+  gold_adls_path:
+    description: External Delta table location in ADLS Gen2
+    default: "abfss://geo-data@geodatademo.dfs.core.windows.net/gold/store_weights/"
+
+
+# ------------------------------------------------------------
+# DATABRICKS WORKFLOW
+# ------------------------------------------------------------
+
+resources:
+  jobs:
+
+    sobeys_mmm_workflow:
+      name: Sobeys_MMM_Workflow
+
+      # Prevent overlapping workflow runs.
+      max_concurrent_runs: 1
+
+      # Parameters available to all notebook tasks.
+      parameters:
+
+        - name: catalog
+          default: ${var.catalog}
+
+        - name: province_path
+          default: ${var.province_path}
+
+        - name: city_path
+          default: ${var.city_path}
+
+        - name: city_fsa_path
+          default: ${var.city_fsa_path}
+
+        - name: store_master_path
+          default: ${var.store_master_path}
+
+        - name: gold_adls_path
+          default: ${var.gold_adls_path}
+
+
+      # ======================================================
+      # STEP 1: SOURCE CHANGE DETECTION
+      # ======================================================
+
+      tasks:
+
+        # Compare current source hashes with successful hashes.
+        - task_key: check_geo_changes
+
+          existing_cluster_id: ${var.cluster_id}
+
+          notebook_task:
+            notebook_path: ./geography/src/bronze/00_check_geo_changes.py
+
+
+        # ====================================================
+        # STEP 2: CONDITIONAL EXECUTION
+        # ====================================================
+
+        # Determine if any Geography input has changed.
+        - task_key: geo_any_changed
+
+          depends_on:
+            - task_key: check_geo_changes
+
+          condition_task:
+            op: EQUAL_TO
+            left: '{{tasks.check_geo_changes.values.any_geo_changed}}'
+            right: 'true'
+
+
+        # Check Province source.
+        - task_key: province_changed
+
+          depends_on:
+            - task_key: check_geo_changes
+
+          condition_task:
+            op: EQUAL_TO
+            left: '{{tasks.check_geo_changes.values.province_changed}}'
+            right: 'true'
+
+
+        # Check City source.
+        - task_key: city_changed
+
+          depends_on:
+            - task_key: check_geo_changes
+
+          condition_task:
+            op: EQUAL_TO
+            left: '{{tasks.check_geo_changes.values.city_changed}}'
+            right: 'true'
+
+
+        # Check City-FSA source.
+        - task_key: city_fsa_changed
+
+          depends_on:
+            - task_key: check_geo_changes
+
+          condition_task:
+            op: EQUAL_TO
+            left: '{{tasks.check_geo_changes.values.city_fsa_changed}}'
+            right: 'true'
+
+
+        # Check Store Master source.
+        - task_key: store_master_changed
+
+          depends_on:
+            - task_key: check_geo_changes
+
+          condition_task:
+            op: EQUAL_TO
+            left: '{{tasks.check_geo_changes.values.store_master_changed}}'
+            right: 'true'
+
+
+        # ====================================================
+        # STEP 3: BRONZE INGESTION
+        #
+        # Run only the tasks whose input files changed.
+        # Independent ingestion tasks can run in parallel.
+        # ====================================================
+
+        - task_key: ingest_province
+
+          depends_on:
+            - task_key: province_changed
+              outcome: 'true'
+
+          existing_cluster_id: ${var.cluster_id}
+
+          notebook_task:
+            notebook_path: ./geography/src/bronze/01_ingest_province.py
+
+
+        - task_key: ingest_city
+
+          depends_on:
+            - task_key: city_changed
+              outcome: 'true'
+
+          existing_cluster_id: ${var.cluster_id}
+
+          notebook_task:
+            notebook_path: ./geography/src/bronze/02_ingest_city.py
+
+
+        - task_key: ingest_city_fsa
+
+          depends_on:
+            - task_key: city_fsa_changed
+              outcome: 'true'
+
+          existing_cluster_id: ${var.cluster_id}
+
+          notebook_task:
+            notebook_path: ./geography/src/bronze/03_ingest_city_fsa.py
+
+
+        - task_key: ingest_store_master
+
+          depends_on:
+            - task_key: store_master_changed
+              outcome: 'true'
+
+          existing_cluster_id: ${var.cluster_id}
+
+          notebook_task:
+            notebook_path: ./geography/src/bronze/04_ingest_store_master.py
+
+
+        # ====================================================
+        # STEP 4: SILVER TRANSFORMATIONS
+        #
+        # If any source changes, rerun all Silver processing.
+        # NONE_FAILED allows unchanged Bronze branches to skip
+        # without blocking Silver, but prevents processing
+        # after an ingestion failure.
+        # ====================================================
+
+        - task_key: geo_reference_cleaning
+
+          depends_on:
+            - task_key: geo_any_changed
+              outcome: 'true'
+            - task_key: ingest_province
+            - task_key: ingest_city
+            - task_key: ingest_city_fsa
+            - task_key: ingest_store_master
+
+          run_if: NONE_FAILED
+
+          existing_cluster_id: ${var.cluster_id}
+
+          notebook_task:
+            notebook_path: ./geography/src/silver/reference_data_cleaning.py
+
+
+        # Allocate Province population to cities.
+        - task_key: geo_city_population
+
+          depends_on:
+            - task_key: geo_reference_cleaning
+
+          existing_cluster_id: ${var.cluster_id}
+
+          notebook_task:
+            notebook_path: ./geography/src/silver/city_population.py
+
+
+        # Allocate City population to FSAs.
+        - task_key: geo_fsa_population
+
+          depends_on:
+            - task_key: geo_city_population
+
+          existing_cluster_id: ${var.cluster_id}
+
+          notebook_task:
+            notebook_path: ./geography/src/silver/fsa_population.py
+
+
+        # Allocate FSA population among stores.
+        - task_key: geo_store_population
+
+          depends_on:
+            - task_key: geo_fsa_population
+
+          existing_cluster_id: ${var.cluster_id}
+
+          notebook_task:
+            notebook_path: ./geography/src/silver/store_population_allocation.py
+
+
+        # ====================================================
+        # STEP 5: GOLD TRANSFORMATIONS
+        # ====================================================
+
+        # Normalize store weights within each province.
+        - task_key: geo_province_weights
+
+          depends_on:
+            - task_key: geo_store_population
+
+          existing_cluster_id: ${var.cluster_id}
+
+          notebook_task:
+            notebook_path: ./geography/src/gold/province_store_weight.py
+
+
+        # Publish the final five-column Delta output to ADLS.
+        - task_key: geo_final_weights
+
+          depends_on:
+            - task_key: geo_province_weights
+
+          existing_cluster_id: ${var.cluster_id}
+
+          notebook_task:
+            notebook_path: ./geography/src/gold/final_store_weights.py
+
+
+        # ====================================================
+        # STEP 6: FINAL GOLD VALIDATION
+        #
+        # Validate schema, duplicates, nulls, store weights,
+        # province totals, Delta format, and ADLS location.
+        # ====================================================
+
+        - task_key: geo_gold_validation
+
+          depends_on:
+            - task_key: geo_final_weights
+
+          existing_cluster_id: ${var.cluster_id}
+
+          notebook_task:
+            notebook_path: ./tests/validation/geo_validation.py
+
+
+        # ====================================================
+        # STEP 7: COMMIT SUCCESSFUL SOURCE HASHES
+        #
+        # Update the SHA-256 control table only after the
+        # final Gold validation succeeds.
+        #
+        # This task requires 05_commit_geo_hashes.py,
+        # which still needs to be implemented.
+        # ====================================================
+
+        - task_key: geo_commit_hashes
+
+          depends_on:
+            - task_key: geo_gold_validation
+
+          existing_cluster_id: ${var.cluster_id}
+
+          notebook_task:
+            notebook_path: ./geography/src/bronze/05_commit_geo_hashes.py
+
+
+# ------------------------------------------------------------
+# DEPLOYMENT ENVIRONMENT
+# ------------------------------------------------------------
+
+targets:
+
+  dev:
+    default: true
+    mode: development
