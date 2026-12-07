@@ -1,70 +1,67 @@
+# Databricks notebook source
+
 """
-End-to-end test for the Geography pipeline.
+End-to-End data validation for the Geography pipeline.
 
-Triggers the Databricks workflow and validates the final CSV output.
-Run this test separately, not inside the Geography workflow.
+TESTS PERFORMED:
+
+1. Verify that the final CSV is available and readable.
+2. Verify that the source and final output store counts match.
+3. Verify that the source and final output contain the same store IDs.
+
+EXECUTION:
+    Run after Gold validation.
+    Any failed validation stops the workflow.
+    This notebook does not modify any data.
 """
 
-import os
-from datetime import timedelta
+# Receive configuration from the Databricks workflow.
+dbutils.widgets.text("catalog", "")
+dbutils.widgets.text("gold_adls_path", "")
 
-from databricks.sdk import WorkspaceClient
-from databricks.connect import DatabricksSession
+catalog = dbutils.widgets.get("catalog")
+gold_path = dbutils.widgets.get("gold_adls_path")
+
+if not catalog or not gold_path:
+    raise ValueError("Catalog and Gold ADLS path are required")
 
 
-def test_geography_end_to_end():
+# TEST 1: Verify that the final CSV is available and readable.
+# Spark raises an error if the CSV is missing or inaccessible.
+gold = (
+    spark.read
+    .option("header", True)
+    .option("mode", "FAILFAST")
+    .csv(gold_path)
+)
 
-    # Retrieve the Databricks Job ID and final ADLS output path
-    # from environment variables to avoid hardcoding.
-    job_id = os.environ.get("GEO_JOB_ID")
-    gold_path = os.environ.get("GEO_GOLD_ADLS_PATH")
+# Read the original Store Master from Bronze.
+source = spark.table(f"{catalog}.bronze.store_master")
 
-    # Ensure the required test parameters are available.
-    if not job_id or not gold_path:
-        raise ValueError(
-            "GEO_JOB_ID and GEO_GOLD_ADLS_PATH are required"
-        )
 
-    # Establish a connection to the Databricks workspace.
-    client = WorkspaceClient()
+# TEST 2: Verify that no store records are lost during processing.
+source_count = source.count()
+gold_count = gold.count()
 
-    # Trigger the Geography workflow and wait for its completion.
-    # The test waits for a maximum of 60 minutes.
-    run = client.jobs.run_now(
-        job_id=int(job_id),
-        job_parameters={"gold_adls_path": gold_path}
-    ).result(timeout=timedelta(minutes=60))
-
-    # Verify that the workflow completed successfully.
-    # Stop the test if the workflow failed.
-    assert (
-        run.state
-        and run.state.result_state
-        and run.state.result_state.value == "SUCCESS"
-    ), f"Geography workflow failed: {run.state}"
-
-    # Connect to Databricks Serverless compute to validate
-    # the final output stored in ADLS.
-    spark = DatabricksSession.builder.serverless().getOrCreate()
-
-    # Read the final Geography CSV using its first row as column names.
-    df = spark.read.option("header", True).csv(gold_path)
-
-    # Define the required output columns consumed by the Media pipeline.
-    expected_columns = [
-        "store_id",
-        "city_name",
-        "province_name",
-        "fsa",
-        "store_weight"
-    ]
-
-    # Validate that the output contains exactly the required columns
-    # in the expected order.
-    assert df.columns == expected_columns, (
-        "Invalid Gold output columns"
+if source_count != gold_count:
+    raise ValueError(
+        f"Store count mismatch: Source={source_count}, Gold={gold_count}"
     )
 
-    # Ensure the published CSV contains store data.
-    # Reading one row is sufficient to check whether it is empty.
-    assert df.take(1), "Gold output is empty"
+
+# TEST 3: Verify that both datasets contain the same store IDs,
+# including their occurrences.
+source_ids = source.select("store_id")
+gold_ids = gold.select("store_id")
+
+if (
+    source_ids.exceptAll(gold_ids).take(1)
+    or gold_ids.exceptAll(source_ids).take(1)
+):
+    raise ValueError("Store IDs differ between source and final output")
+
+
+# Display results after all tests pass.
+print("Geography End-to-End validation PASSED")
+print(f"Total stores validated: {gold_count}")
+print(f"Validated CSV location: {gold_path}")
