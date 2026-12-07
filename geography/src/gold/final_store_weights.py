@@ -3,7 +3,7 @@
 """
 Validate and publish final Geography store weights to ADLS.
 
-The Media Pipeline consumes this external Delta table.
+The Media Pipeline consumes the published CSV data.
 """
 
 import json
@@ -29,7 +29,6 @@ try:
         raise ValueError("Catalog or Gold ADLS path is missing")
 
     source = f"{catalog}.gold.province_store_weight"
-    target = f"{catalog}.gold.store_weights"
 
     # Prepare exactly the five columns required by Media.
     df = spark.table(source).select(
@@ -72,36 +71,50 @@ try:
     if row_count == 0:
         raise ValueError("Final Gold output is empty")
 
-    # Register an external Delta table at the authorized ADLS path.
-    # The managed identity and external location permissions
-    # must already be configured in Unity Catalog.
-    spark.sql(f"""
-        CREATE TABLE IF NOT EXISTS {target} (
-            store_id STRING,
-            city_name STRING,
-            province_name STRING,
-            fsa STRING,
-            store_weight DOUBLE
+    # -----------------------------------------------------
+    # Publish final Geography store weights to ADLS in CSV
+    # format instead of Delta format.
+    #
+    # coalesce(1) produces a single CSV data file.
+    # overwrite replaces the previous output.
+    # header retains the column names.
+    # -----------------------------------------------------
+
+    (
+        df.coalesce(1)
+        .write
+        .mode("overwrite")
+        .option("header", "true")
+        .format("csv")
+        .save(gold_adls_path)
+    )
+
+    logger.info(
+        "Published %s stores to ADLS in CSV format: %s",
+        row_count,
+        gold_adls_path
+    )
+
+    # Verify that the published CSV contains all output rows.
+    published_df = (
+        spark.read
+        .option("header", "true")
+        .schema(df.schema)
+        .csv(gold_adls_path)
+    )
+
+    published_count = published_df.count()
+
+    if published_count != row_count:
+        raise ValueError(
+            f"Published CSV has {published_count} rows; "
+            f"expected {row_count}"
         )
-        USING DELTA
-        LOCATION '{gold_adls_path}'
-    """)
 
-    # Refresh the external table using a transactional Delta write.
-    df.createOrReplaceTempView("new_geography_weights")
-
-    spark.sql(f"""
-        INSERT OVERWRITE TABLE {target}
-        SELECT
-            store_id,
-            city_name,
-            province_name,
-            fsa,
-            store_weight
-        FROM new_geography_weights
-    """)
-
-    logger.info("Published %s stores to %s", row_count, target)
+    logger.info(
+        "Published CSV validated successfully: %s rows",
+        published_count
+    )
 
     # Record the source hashes computed by 00_check_geo_changes
     # only now that the full pipeline has succeeded, so the next
@@ -134,6 +147,7 @@ try:
         """)
 
         logger.info("Geography source state updated")
+
     else:
         logger.warning(
             "No source hashes from 00_check_geo_changes "
