@@ -1,4 +1,3 @@
-# Testing Git synchronization
 # ============================================================
 # GEOGRAPHY DATA PIPELINE - DATABRICKS WORKFLOW
 #
@@ -16,32 +15,36 @@
 bundle:
   name: geography-pipeline
 
+
 # ------------------------------------------------------------
 # CONFIGURATION VARIABLES
 # ------------------------------------------------------------
 
 variables:
-  cluster_id:
-    description: Existing Databricks cluster ID
 
   catalog:
     description: Unity Catalog name
+    default: "test_geo"
 
   province_path:
     description: Province source CSV path
+    default: "abfss://geo@geograp.dfs.core.windows.net/PROVINCE.csv"
 
   city_path:
     description: City source CSV path
+    default: "abfss://geo@geograp.dfs.core.windows.net/CITY.csv"
 
   city_fsa_path:
     description: City-FSA source CSV path
+    default: "abfss://geo@geograp.dfs.core.windows.net/FSA.csv"
 
   store_master_path:
     description: Store Master source CSV path
+    default: "abfss://geo@geograp.dfs.core.windows.net/STORE MASTER.csv"
 
   gold_adls_path:
     description: External Gold Delta table location
-    default: "abfss://geo-data@geodatademo.dfs.core.windows.net/gold/store_weights/"
+    default: "abfss://geo@geograp.dfs.core.windows.net/gold/store_weights/"
 
 
 # ------------------------------------------------------------
@@ -56,8 +59,21 @@ resources:
       # Prevent multiple executions from overlapping.
       max_concurrent_runs: 1
 
+      queue:
+        enabled: true
+
+      # Serverless compute configuration.
+      environments:
+        - environment_key: Default
+          spec:
+            environment_version: "6"
+
+      performance_target: PERFORMANCE_OPTIMIZED
+
+
       # Values passed to the Python notebook tasks.
       parameters:
+
         - name: catalog
           default: ${var.catalog}
 
@@ -84,7 +100,7 @@ resources:
         # ====================================================
 
         - task_key: check_geo_changes
-          existing_cluster_id: ${var.cluster_id}
+          environment_key: Default
           notebook_task:
             notebook_path: ./geography/src/bronze/00_check_geo_changes.py
 
@@ -104,6 +120,7 @@ resources:
             left: '{{tasks.check_geo_changes.values.any_geo_changed}}'
             right: 'true'
 
+
         - task_key: province_changed
           depends_on:
             - task_key: check_geo_changes
@@ -111,6 +128,7 @@ resources:
             op: EQUAL_TO
             left: '{{tasks.check_geo_changes.values.province_changed}}'
             right: 'true'
+
 
         - task_key: city_changed
           depends_on:
@@ -120,6 +138,7 @@ resources:
             left: '{{tasks.check_geo_changes.values.city_changed}}'
             right: 'true'
 
+
         - task_key: city_fsa_changed
           depends_on:
             - task_key: check_geo_changes
@@ -127,6 +146,7 @@ resources:
             op: EQUAL_TO
             left: '{{tasks.check_geo_changes.values.city_fsa_changed}}'
             right: 'true'
+
 
         - task_key: store_master_changed
           depends_on:
@@ -148,31 +168,34 @@ resources:
           depends_on:
             - task_key: province_changed
               outcome: 'true'
-          existing_cluster_id: ${var.cluster_id}
+          environment_key: Default
           notebook_task:
             notebook_path: ./geography/src/bronze/01_ingest_province.py
+
 
         - task_key: ingest_city
           depends_on:
             - task_key: city_changed
               outcome: 'true'
-          existing_cluster_id: ${var.cluster_id}
+          environment_key: Default
           notebook_task:
             notebook_path: ./geography/src/bronze/02_ingest_city.py
+
 
         - task_key: ingest_city_fsa
           depends_on:
             - task_key: city_fsa_changed
               outcome: 'true'
-          existing_cluster_id: ${var.cluster_id}
+          environment_key: Default
           notebook_task:
             notebook_path: ./geography/src/bronze/03_ingest_city_fsa.py
+
 
         - task_key: ingest_store_master
           depends_on:
             - task_key: store_master_changed
               outcome: 'true'
-          existing_cluster_id: ${var.cluster_id}
+          environment_key: Default
           notebook_task:
             notebook_path: ./geography/src/bronze/04_ingest_store_master.py
 
@@ -196,31 +219,34 @@ resources:
             - task_key: ingest_city_fsa
             - task_key: ingest_store_master
           run_if: NONE_FAILED
-          existing_cluster_id: ${var.cluster_id}
+          environment_key: Default
           notebook_task:
             notebook_path: ./geography/src/silver/reference_data_cleaning.py
+
 
         # Allocate Province population to cities.
         - task_key: geo_city_population
           depends_on:
             - task_key: geo_reference_cleaning
-          existing_cluster_id: ${var.cluster_id}
+          environment_key: Default
           notebook_task:
             notebook_path: ./geography/src/silver/city_population.py
+
 
         # Allocate City population to FSAs.
         - task_key: geo_fsa_population
           depends_on:
             - task_key: geo_city_population
-          existing_cluster_id: ${var.cluster_id}
+          environment_key: Default
           notebook_task:
             notebook_path: ./geography/src/silver/fsa_population.py
+
 
         # Allocate FSA population to individual stores.
         - task_key: geo_store_population
           depends_on:
             - task_key: geo_fsa_population
-          existing_cluster_id: ${var.cluster_id}
+          environment_key: Default
           notebook_task:
             notebook_path: ./geography/src/silver/store_population_allocation.py
 
@@ -233,15 +259,16 @@ resources:
         - task_key: geo_province_weights
           depends_on:
             - task_key: geo_store_population
-          existing_cluster_id: ${var.cluster_id}
+          environment_key: Default
           notebook_task:
             notebook_path: ./geography/src/gold/province_store_weight.py
+
 
         # Publish final Delta table to external ADLS storage.
         - task_key: geo_final_weights
           depends_on:
             - task_key: geo_province_weights
-          existing_cluster_id: ${var.cluster_id}
+          environment_key: Default
           notebook_task:
             notebook_path: ./geography/src/gold/final_store_weights.py
 
@@ -261,7 +288,7 @@ resources:
         - task_key: geo_gold_validation
           depends_on:
             - task_key: geo_final_weights
-          existing_cluster_id: ${var.cluster_id}
+          environment_key: Default
           notebook_task:
             notebook_path: ./tests/validation/geo_validation.py
 

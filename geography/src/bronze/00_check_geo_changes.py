@@ -1,5 +1,8 @@
-
 # Databricks notebook source
+# /// script
+# [tool.databricks.environment]
+# environment_version = "6"
+# ///
 
 """
 Purpose:
@@ -26,6 +29,8 @@ Pipeline behavior:
 
 # Import the reusable hashing function from shared utils.
 # This prevents duplicating hashing logic across pipelines.
+import json
+
 from utils.hashing import detect_source_changes
 
 
@@ -79,6 +84,66 @@ if not catalog or any(
     raise ValueError(
         "Catalog and all Geography source paths are required"
     )
+
+# Guard the catalog identifier before using it in SQL.
+if not catalog.replace("_", "").isalnum():
+    raise ValueError(f"Invalid catalog name: {catalog}")
+
+
+# ---------------------------------------------------------
+# STEP 2B: INITIALIZE SCHEMAS AND CONTROL TABLES
+# ---------------------------------------------------------
+
+# The bronze schema holds external CSV tables registered by
+# the Bronze ingestion notebooks directly on the original
+# source CSV files. Silver, Gold and Control use Delta.
+# All statements are idempotent.
+#
+# The shared audit table is created here, before the
+# parallel ingestion tasks start, so that they only append
+# to it and never race to create it.
+#
+# Its columns must match the schema in utils/audit.py.
+init_statements = [
+    f"CREATE SCHEMA IF NOT EXISTS `{catalog}`.bronze",
+    f"CREATE SCHEMA IF NOT EXISTS `{catalog}`.control",
+    f"CREATE SCHEMA IF NOT EXISTS `{catalog}`.silver",
+    f"CREATE SCHEMA IF NOT EXISTS `{catalog}`.gold",
+    f"""
+    CREATE TABLE IF NOT EXISTS `{catalog}`.control.pipeline_audit (
+        pipeline STRING,
+        layer STRING,
+        task STRING,
+        status STRING,
+        row_count BIGINT,
+        executed_at TIMESTAMP,
+        message STRING
+    ) USING DELTA
+    """,
+    f"""
+    CREATE TABLE IF NOT EXISTS `{catalog}`.control.geography_source_state (
+        source_name STRING,
+        checksum STRING,
+        updated_at TIMESTAMP
+    ) USING DELTA
+    """
+]
+
+for statement in init_statements:
+    try:
+        spark.sql(statement)
+    except Exception as error:
+        message = str(error)
+        if "PERMISSION_DENIED" in message or "Insufficient privileges" in message:
+            raise PermissionError(
+                f"The job identity cannot initialize objects in catalog "
+                f"'{catalog}'. It needs USE CATALOG and CREATE SCHEMA on "
+                f"the catalog (and CREATE TABLE on the schemas). "
+                f"Original error: {message}"
+            ) from error
+        raise
+
+print(f"Schemas bronze/control/silver/gold and control tables ready in {catalog}")
 
 
 # ---------------------------------------------------------
@@ -161,6 +226,43 @@ any_geo_changed = any(
 
 
 # ---------------------------------------------------------
+# STEP 5B: CHECK BRONZE TABLE REGISTRATION
+# ---------------------------------------------------------
+
+# Each Bronze table must be an external CSV table whose
+# location is its configured source file. If it is missing,
+# not CSV, or points elsewhere, that source's Bronze task must
+# run even when the file hash is unchanged.
+#
+# any_geo_changed stays hash-based only, so a registration-only
+# run does not force Silver and Gold recalculation.
+def bronze_registration_required(source_name, source_path):
+    table_name = f"{catalog}.bronze.{source_name}"
+
+    if not spark.catalog.tableExists(table_name):
+        return True
+
+    details = {
+        row.col_name: row.data_type
+        for row in spark.sql(
+            f"DESCRIBE TABLE EXTENDED {table_name}"
+        ).collect()
+    }
+
+    return (
+        (details.get("Provider") or "").lower() != "csv"
+        or (details.get("Location") or "").rstrip("/")
+        != source_path.rstrip("/")
+    )
+
+
+needs_registration = {
+    source_name: bronze_registration_required(source_name, path)
+    for source_name, path in source_paths.items()
+}
+
+
+# ---------------------------------------------------------
 # STEP 6: PUBLISH INDIVIDUAL CHANGE FLAGS
 # ---------------------------------------------------------
 
@@ -183,7 +285,12 @@ for source_name, result in results.items():
     #
     # Databricks If/else tasks can compare these values
     # to decide whether an ingestion task should execute.
-    change_flag = str(result["changed"]).lower()
+    #
+    # The Bronze task also runs when its external table must be
+    # (re)registered, even if the file itself is unchanged.
+    change_flag = str(
+        result["changed"] or needs_registration[source_name]
+    ).lower()
 
     # Publish the individual flag to Databricks Jobs.
     #
@@ -198,6 +305,8 @@ for source_name, result in results.items():
     status = (
         "CHANGED"
         if result["changed"]
+        else "UNCHANGED (Bronze table registration required)"
+        if needs_registration[source_name]
         else "UNCHANGED"
     )
 
@@ -217,6 +326,17 @@ for source_name, result in results.items():
 dbutils.jobs.taskValues.set(
     key="any_geo_changed",
     value=str(any_geo_changed).lower()
+)
+
+# Publish the current hashes so the final Gold task can
+# record them in geography_source_state only after the
+# whole pipeline succeeds.
+dbutils.jobs.taskValues.set(
+    key="source_hashes",
+    value=json.dumps({
+        name: result["current_hash"]
+        for name, result in results.items()
+    })
 )
 
 

@@ -1,4 +1,3 @@
-
 # Databricks notebook source
 
 """
@@ -13,7 +12,8 @@ INPUT:
 4. STORE MASTER.csv
 
 PROCESSING:
-1. Read original CSV files directly from ADLS.
+1. Read the four Bronze external CSV tables
+   ({catalog}.bronze.province, city, city_fsa, store_master).
 2. Remove unnecessary spaces.
 3. Convert population, dwelling and store-size fields to numeric.
 4. Validate missing values and duplicate business keys.
@@ -29,7 +29,7 @@ silver.store_master_clean
 
 IMPORTANT:
 Original CSV files are not modified.
-Bronze Delta tables are not required.
+Bronze tables are external CSV tables, not Delta.
 """
 
 from pyspark.sql import functions as F
@@ -42,23 +42,9 @@ from utils.audit import write_audit
 # STEP 1: RECEIVE JOB PARAMETERS
 # ---------------------------------------------------------
 
-for name in [
-    "catalog",
-    "province_path",
-    "city_path",
-    "city_fsa_path",
-    "store_master_path"
-]:
-    dbutils.widgets.text(name, "")
+dbutils.widgets.text("catalog", "")
 
 catalog = dbutils.widgets.get("catalog")
-
-source_paths = {
-    "province": dbutils.widgets.get("province_path"),
-    "city": dbutils.widgets.get("city_path"),
-    "city_fsa": dbutils.widgets.get("city_fsa_path"),
-    "store_master": dbutils.widgets.get("store_master_path")
-}
 
 logger = get_logger(
     "geography", "silver", "reference_data_cleaning"
@@ -66,18 +52,21 @@ logger = get_logger(
 
 
 # ---------------------------------------------------------
-# STEP 2: READ THE ORIGINAL CSV FILES
+# STEP 2: READ THE BRONZE EXTERNAL CSV TABLES
 # ---------------------------------------------------------
 
-def read_csv(path):
-    """Read the CSV without changing its original data types."""
+def read_bronze(name):
+    """Read one Bronze CSV table (all columns are STRING)."""
 
-    df = (
-        spark.read
-        .option("header", "true")
-        .option("inferSchema", "false")
-        .csv(path)
-    )
+    table_name = f"{catalog}.bronze.{name}"
+
+    if not spark.catalog.tableExists(table_name):
+        raise ValueError(
+            f"Bronze table not found: {table_name}. Run the "
+            f"Bronze ingestion task for '{name}' first."
+        )
+
+    df = spark.table(table_name)
 
     # Remove extra spaces from column names.
     return df.toDF(*[name.strip() for name in df.columns])
@@ -90,7 +79,7 @@ def read_csv(path):
 def clean_source(name, required_columns, numeric_columns, keys):
     """Clean one CSV and validate mandatory fields."""
 
-    df = read_csv(source_paths[name])
+    df = read_bronze(name)
 
     # Ensure all required columns exist.
     missing = set(required_columns) - set(df.columns)
@@ -176,12 +165,8 @@ try:
     logger.info("Reference data cleaning started")
 
     # Validate required Job parameters.
-    if not catalog or any(
-        not path for path in source_paths.values()
-    ):
-        raise ValueError(
-            "Catalog and all source paths are required"
-        )
+    if not catalog:
+        raise ValueError("Catalog name is required")
 
     # Clean Province reference data.
     province = clean_source(

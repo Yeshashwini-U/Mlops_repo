@@ -1,4 +1,3 @@
-
 # Databricks notebook source
 
 """
@@ -6,6 +5,8 @@ Validate and publish final Geography store weights to ADLS.
 
 The Media Pipeline consumes this external Delta table.
 """
+
+import json
 
 from pyspark.sql import functions as F
 
@@ -101,6 +102,43 @@ try:
     """)
 
     logger.info("Published %s stores to %s", row_count, target)
+
+    # Record the source hashes computed by 00_check_geo_changes
+    # only now that the full pipeline has succeeded, so the next
+    # run can skip unchanged sources.
+    source_hashes = dbutils.jobs.taskValues.get(
+        taskKey="00_check_geo_changes",
+        key="source_hashes",
+        default="",
+        debugValue=""
+    )
+
+    if source_hashes:
+        (
+            spark.createDataFrame(
+                list(json.loads(source_hashes).items()),
+                "source_name STRING, checksum STRING"
+            )
+            .withColumn("updated_at", F.current_timestamp())
+            .createOrReplaceTempView("new_geography_source_state")
+        )
+
+        spark.sql(f"""
+            MERGE INTO {catalog}.control.geography_source_state t
+            USING new_geography_source_state s
+            ON t.source_name = s.source_name
+            WHEN MATCHED THEN UPDATE SET
+                t.checksum = s.checksum,
+                t.updated_at = s.updated_at
+            WHEN NOT MATCHED THEN INSERT *
+        """)
+
+        logger.info("Geography source state updated")
+    else:
+        logger.warning(
+            "No source hashes from 00_check_geo_changes "
+            "(not running as a job); source state not updated"
+        )
 
     write_audit(
         spark, f"{catalog}.control.pipeline_audit",
