@@ -1,39 +1,48 @@
-
 # Databricks notebook source
 
 """
-PURPOSE:
-Validate the final Gold output of the Geography Pipeline.
+Validate the final published CSV output of the Geography pipeline.
 
-This file verifies that:
-1. The final Gold table exists.
-2. It contains exactly the five required columns.
-3. No required values are null or blank.
-4. Every Store ID is unique.
-5. Store weights are valid percentages.
-6. Weights total 100% within each province.
-7. The table is stored in Delta format on ADLS Gen2.
+VALIDATIONS PERFORMED:
 
-This validation is performed after Gold publication
-and before the Media Pipeline consumes the output.
+1. Verify that the configured ADLS path is valid.
+2. Verify that the published CSV is available and readable.
+3. Verify that the CSV contains exactly five required columns.
+4. Ensure the published dataset is not empty.
+5. Check for null or blank values in required columns.
+6. Ensure every store ID is unique.
+7. Verify that store weights are numeric and between 0 and 100.
+8. Verify that store weights total 100% within each province.
 
-Any failed check raises an error and fails the task.
+EXECUTION:
+    Run after the final Gold publication task.
+    Any failed validation raises an error and fails the task.
+    This notebook only reads data and does not modify the output.
 """
 
-from pyspark.sql import functions as F
-
-# Receive configuration from the Databricks workflow.
-dbutils.widgets.text("catalog", "")
+# Receive the final CSV location from workflow parameters.
 dbutils.widgets.text("gold_adls_path", "")
+gold_path = dbutils.widgets.get("gold_adls_path")
 
-catalog = dbutils.widgets.get("catalog")
-expected_path = dbutils.widgets.get("gold_adls_path")
 
-if not catalog:
-    raise ValueError("Unity Catalog name is required")
+# VALIDATION 1: Verify the ADLS output path.
+if not gold_path.lower().startswith("abfss://"):
+    raise ValueError("A valid ADLS Gen2 output path is required")
 
-table_name = f"{catalog}.gold.store_weights"
+print(f"Starting Gold validation: {gold_path}")
 
+
+# VALIDATION 2: Read the published CSV.
+# Spark raises an error if the output is missing or inaccessible.
+df = (
+    spark.read
+    .option("header", True)
+    .option("mode", "FAILFAST")
+    .csv(gold_path)
+)
+
+
+# VALIDATION 3: Verify the required output columns.
 expected_columns = [
     "store_id",
     "city_name",
@@ -42,117 +51,74 @@ expected_columns = [
     "store_weight"
 ]
 
-print(f"Starting Gold validation: {table_name}")
-
-
-# VALIDATION 1: Check that the Gold table exists.
-# Purpose: Prevent Media from reading a missing dataset.
-if not spark.catalog.tableExists(table_name):
-    raise ValueError(f"Gold table not found: {table_name}")
-
-df = spark.table(table_name)
-
-
-# VALIDATION 2: Verify the exact five-column schema.
-# Purpose: Ensure the output matches Media's input contract.
 if df.columns != expected_columns:
-    raise ValueError(
-        f"Unexpected Gold schema: {df.columns}"
-    )
+    raise ValueError(f"Unexpected Gold columns: {df.columns}")
 
 
-# VALIDATION 3: Ensure the table is not empty.
-# Purpose: Prevent an empty Gold output from reaching Media.
-row_count = df.count()
-
-if row_count == 0:
-    raise ValueError("Gold table contains no stores")
-
-
-# VALIDATION 4: Check required values.
-# Purpose: Store, city, province, FSA, and weight must be present.
-for column in expected_columns:
-    invalid = F.col(column).isNull()
-
-    if column != "store_weight":
-        invalid = invalid | (
-            F.trim(F.col(column).cast("string")) == ""
-        )
-
-    if df.filter(invalid).limit(1).count():
-        raise ValueError(
-            f"Null or blank values found in {column}"
-        )
-
-
-# VALIDATION 5: Check duplicate Store IDs.
-# Purpose: Each store must receive exactly one weight.
-duplicates = (
-    df.groupBy("store_id")
-    .count()
-    .filter(F.col("count") > 1)
+# Convert store_weight to a numeric type for validation.
+# Invalid numeric values are converted to NULL.
+df = df.withColumn(
+    "store_weight",
+    df.store_weight.try_cast("double")
 )
 
-if duplicates.limit(1).count():
-    raise ValueError("Duplicate Store IDs found")
+df.createOrReplaceTempView("gold_output")
 
 
-# VALIDATION 6: Check individual store weights.
-# Purpose: A store's allocation percentage must be valid.
-invalid_weights = df.filter(
-    F.isnan(F.col("store_weight").cast("double"))
-    | (F.col("store_weight") < 0)
-    | (F.col("store_weight") > 100)
-)
+# VALIDATIONS 4, 5, 6 and 7:
+# Check row count, missing values, duplicate IDs and invalid weights.
+summary = spark.sql("""
+    SELECT
+        COUNT(*) AS total_stores,
+        COUNT(DISTINCT store_id) AS unique_stores,
 
-if invalid_weights.limit(1).count():
+        COUNT_IF(
+            store_id IS NULL OR TRIM(store_id) = ''
+            OR city_name IS NULL OR TRIM(city_name) = ''
+            OR province_name IS NULL OR TRIM(province_name) = ''
+            OR fsa IS NULL OR TRIM(fsa) = ''
+            OR store_weight IS NULL
+        ) AS missing_values,
+
+        COUNT_IF(
+            ISNAN(store_weight)
+            OR store_weight < 0
+            OR store_weight > 100
+        ) AS invalid_weights
+
+    FROM gold_output
+""").first()
+
+
+if summary.total_stores == 0:
+    raise ValueError("Gold output contains no stores")
+
+if summary.missing_values > 0:
+    raise ValueError("Null, blank or nonnumeric values found")
+
+if summary.total_stores != summary.unique_stores:
+    raise ValueError("Duplicate store IDs found")
+
+if summary.invalid_weights > 0:
     raise ValueError("Invalid store weights found")
 
 
-# VALIDATION 7: Check total weight within each province.
-# Purpose: Provincial Media spend must be fully allocated.
-# A small tolerance handles floating-point differences.
-province_totals = (
-    df.groupBy("province_name")
-    .agg(
-        F.sum("store_weight").alias("total_weight")
-    )
-)
+# VALIDATION 8: Verify that each province's total weight is 100%.
+# The tolerance allows minor floating-point differences.
+invalid_provinces = spark.sql("""
+    SELECT
+        province_name,
+        SUM(store_weight) AS total_weight
+    FROM gold_output
+    GROUP BY province_name
+    HAVING ABS(SUM(store_weight) - 100.0) > 0.0001
+""")
 
-invalid_provinces = province_totals.filter(
-    F.abs(F.col("total_weight") - 100.0) > 0.0001
-)
-
-if invalid_provinces.limit(1).count():
-    raise ValueError(
-        "Store weights do not total 100% per province"
-    )
+if invalid_provinces.take(1):
+    raise ValueError("Store weights do not total 100% per province")
 
 
-# VALIDATION 8: Check Delta storage and ADLS location.
-# Purpose: Confirm Media will read the expected Delta dataset.
-details = spark.sql(
-    f"DESCRIBE DETAIL {table_name}"
-).first()
-
-if details["format"].lower() != "delta":
-    raise ValueError("Gold table is not in Delta format")
-
-actual_path = details["location"]
-
-if not actual_path.lower().startswith("abfss://"):
-    raise ValueError("Gold table is not stored in ADLS Gen2")
-
-# If a specific external path is configured, verify it.
-if expected_path:
-    if actual_path.rstrip("/") != expected_path.rstrip("/"):
-        raise ValueError(
-            f"Unexpected Gold location: {actual_path}"
-        )
-
-
-# All checks passed.
+# Display the validation results after all checks pass.
 print("Geography Gold validation PASSED")
-print(f"Total stores: {row_count}")
-print(f"Total provinces: {province_totals.count()}")
-print(f"Delta location: {actual_path}")
+print(f"Total stores: {summary.total_stores}")
+print(f"CSV location: {gold_path}")
