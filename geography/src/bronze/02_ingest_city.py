@@ -1,171 +1,128 @@
 # Databricks notebook source
 
-"""Register the original City CSV in ADLS as a Bronze UC external CSV table (no copy)."""
+"""
+PURPOSE:
+    Register the original City CSV from ADLS
+    as a Bronze Unity Catalog external CSV table.
+
+INPUT:
+    CITY.csv
+
+OUTPUT:
+    bronze.city
+
+OPERATIONS:
+    1. Read the original CSV from ADLS.
+    2. Register the CSV as an external table.
+    3. Maintain execution logs and audit records.
+    4. Handle execution failures.
+
+NOTE:
+    No data cleaning, validation, standardization or transformation
+    is performed in Bronze.
+    The original CSV file is not copied, moved or modified.
+    All columns are registered as STRING.
+"""
 
 from utils.logger import get_logger
 from utils.audit import write_audit
 
+
+# Retrieve the catalog name and City CSV path from the workflow.
 dbutils.widgets.text("catalog", "")
 dbutils.widgets.text("city_path", "")
 
 catalog = dbutils.widgets.get("catalog")
 source_path = dbutils.widgets.get("city_path")
 
-DATASET = "city"
-
 logger = get_logger("geography", "bronze", "ingest_city")
+
 row_count = 0
 
 try:
     logger.info("City ingestion started")
 
-    if not catalog or not source_path:
-        raise ValueError("Catalog or City path is missing")
+    # -----------------------------------------------------
+    # READ SOURCE CSV
+    # -----------------------------------------------------
 
-    # Read the source CSV in place without inferring data types.
-    # The source file itself is never modified.
-    try:
-        df = (
-            spark.read
-            .option("header", "true")
-            .option("inferSchema", "false")
-            .csv(source_path)
-        )
-        df = df.toDF(*[name.strip() for name in df.columns])
-    except Exception as read_error:
-        raise FileNotFoundError(
-            f"City CSV is unavailable or unreadable: "
-            f"{source_path}. {read_error}"
-        ) from read_error
-
-    required = {
-        "city_id", "city_name",
-        "province_id", "occupied_dwellings"
-    }
-    missing = required - set(df.columns)
-
-    if missing:
-        raise ValueError(f"Missing columns: {sorted(missing)}")
-
-    row_count = df.count()
-
-    if row_count == 0:
-        raise ValueError("City source is empty")
-
-    logger.info("Source records: %s", row_count)
+    # Read the original City CSV directly from ADLS.
+    # Preserve the original column names and STRING data types.
+    df = (
+        spark.read
+        .option("header", "true")
+        .option("inferSchema", "false")
+        .csv(source_path)
+    )
 
     # -----------------------------------------------------
-    # Register the ORIGINAL CSV file, in place, as a Unity
-    # Catalog external CSV table. Only catalog metadata is
-    # created: the source file is never copied, moved or
-    # rewritten.
+    # REGISTER BRONZE EXTERNAL TABLE
     # -----------------------------------------------------
-    target_table = f"{catalog}.bronze.{DATASET}"
-    source_location = source_path.rstrip("/")
 
-    # Every header column is STRING so Bronze exposes the
-    # original values exactly; typing happens in Silver.
+    # Prepare the table schema using the original CSV column names.
+    # Numeric data type conversion will be performed in Silver.
     columns_ddl = ", ".join(
         f"`{name}` STRING" for name in df.columns
     )
 
-    try:
-        # Idempotency: keep an existing registration that already
-        # matches (CSV provider, same source file, same columns).
-        up_to_date = False
+    target = f"{catalog}.bronze.city"
 
-        if spark.catalog.tableExists(target_table):
-            details = {
-                row.col_name: row.data_type
-                for row in spark.sql(
-                    f"DESCRIBE TABLE EXTENDED {target_table}"
-                ).collect()
-            }
-            up_to_date = (
-                (details.get("Provider") or "").lower() == "csv"
-                and (details.get("Location") or "").rstrip("/")
-                == source_location
-                and spark.table(target_table).columns == df.columns
-            )
+    # Register the original CSV as a Unity Catalog external table.
+    # Retain the existing registration if the table already exists.
+    # No additional physical copy of the source CSV is created.
+    spark.sql(f"""
+        CREATE TABLE IF NOT EXISTS {target} ({columns_ddl})
+        USING CSV
+        OPTIONS (header 'true')
+        LOCATION '{source_path}'
+    """)
 
-        if up_to_date:
-            # Keep the registration. REFRESH TABLE is not supported
-            # on serverless; external CSV files are read at query
-            # time, and freshness is verified against the source
-            # file below.
-            logger.info("%s already registered correctly", target_table)
-        else:
-            # Dropping an EXTERNAL table removes only the catalog
-            # entry; it never deletes the underlying CSV file.
-            spark.sql(f"DROP TABLE IF EXISTS {target_table}")
-            escaped_location = source_location.replace("'", "\\'")
-            spark.sql(f"""
-                CREATE TABLE {target_table} ({columns_ddl})
-                USING CSV
-                OPTIONS (header 'true')
-                LOCATION '{escaped_location}'
-            """)
-            logger.info(
-                "Registered %s on %s", target_table, source_location
-            )
+    # -----------------------------------------------------
+    # SUCCESS LOGGING AND AUDITING
+    # -----------------------------------------------------
 
-    except Exception as bronze_error:
-        message = str(bronze_error)
-        if any(marker in message for marker in [
-            "PERMISSION_DENIED", "Insufficient privileges",
-            "AuthorizationPermissionMismatch", "AuthorizationFailure"
-        ]):
-            raise PermissionError(
-                f"Cannot register {target_table} on {source_location}. "
-                f"The job identity needs READ FILES and CREATE EXTERNAL "
-                f"TABLE on the external location covering the source "
-                f"file, and USE SCHEMA plus CREATE TABLE on "
-                f"{catalog}.bronze. Original error: {message}"
-            ) from bronze_error
-        raise
+    # Count source records only for execution monitoring and auditing.
+    row_count = df.count()
 
-    # The registered table must expose exactly the source rows.
-    bronze_df = spark.table(target_table)
-    bronze_count = bronze_df.count()
+    logger.info("City ingestion completed: %s rows", row_count)
 
-    if bronze_count != row_count:
-        raise ValueError(
-            f"{target_table} has {bronze_count} rows; "
-            f"source has {row_count}"
-        )
-
-    # Freshness check (serverless-compatible): the table must return
-    # exactly the current file content, so changed values are what
-    # Silver reads. Fails loudly instead of passing stale data.
-    if (bronze_df.exceptAll(df).limit(1).count()
-            or df.exceptAll(bronze_df).limit(1).count()):
-        raise ValueError(
-            f"{target_table} does not match the current content "
-            f"of {source_location}"
-        )
-
-    logger.info(
-        "Registered %s (%s rows) at %s",
-        target_table, bronze_count, source_location
-    )
-
+    # Record successful ingestion in the pipeline audit table.
     write_audit(
-        spark, f"{catalog}.control.pipeline_audit",
-        "geography", "bronze", "ingest_city",
-        "SUCCESS", row_count
+        spark,
+        f"{catalog}.control.pipeline_audit",
+        "geography",
+        "bronze",
+        "ingest_city",
+        "SUCCESS",
+        row_count
     )
+
 
 except Exception as error:
+
+    # -----------------------------------------------------
+    # FAILURE LOGGING AND AUDITING
+    # -----------------------------------------------------
+
+    # Record the execution error and its traceback.
     logger.exception("City ingestion failed")
 
-    if catalog:
-        try:
-            write_audit(
-                spark, f"{catalog}.control.pipeline_audit",
-                "geography", "bronze", "ingest_city",
-                "FAILED", row_count, str(error)
-            )
-        except Exception:
-            logger.exception("Audit write failed")
+    # Record the failure status and error message in the audit table.
+    try:
+        write_audit(
+            spark,
+            f"{catalog}.control.pipeline_audit",
+            "geography",
+            "bronze",
+            "ingest_city",
+            "FAILED",
+            row_count,
+            str(error)
+        )
 
+    except Exception:
+        # Prevent an audit failure from hiding the original error.
+        logger.exception("Audit write failed")
+
+    # Propagate the original exception to mark the workflow task as failed.
     raise
