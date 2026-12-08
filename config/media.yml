@@ -1,4 +1,181 @@
-# FILE PURPOSE:
-# Contains media platform names, ADLS volume paths, source filenames,
-# column mappings, reference and target table names, fiscal calendar
-# boundaries and processing settings.
+column_standardization:
+  common_rename:
+    province_name: province
+    retail_banner: banner
+
+  common_required:
+    - source_record_id
+    - campaign_id
+    - campaign_name
+    - spend_date
+    - province
+    - banner
+    - currency_code
+    - source_platform
+
+  platforms:
+    Meta:
+      rename:
+        meta_record_id_PK_SK: source_record_id
+        amount_spent: spend_amount
+      required: [spend_amount]
+
+    Pinterest:
+      rename:
+        pinterest_record_id_PK_SK: source_record_id
+        pin_campaign_id: campaign_id
+        pin_campaign_name: campaign_name
+        pinterest_spend: spend_amount
+      required: [spend_amount]
+
+    Google Ads:
+      rename:
+        google_ads_record_id_PK_SK: source_record_id
+        campaign_id_NK: campaign_id
+        report_date: spend_date
+        amount_spent: spend_amount
+      required: [spend_amount]
+
+    Flyers:
+      rename:
+        flyer_record_id_PK_SK: source_record_id
+        campaign_id_NK: campaign_id
+        flyer_campaign_name: campaign_name
+        distribution_date: spend_date
+      required:
+        - distribution_type
+        - copies_distributed
+        - distribution_cost
+        - printing_cost
+
+    TV:
+      rename:
+        tv_record_id_PK_SK: source_record_id
+        campaign_id_NK: campaign_id
+        broadcast_date: spend_date
+      required:
+        - tv_network
+        - spots_aired
+        - gross_media_cost
+        - net_media_cost
+
+    Radio:
+      rename:
+        radio_record_id_PK_SK: source_record_id
+        campaign_id_NK: campaign_id
+        broadcast_date: spend_date
+      required:
+        - radio_station
+        - ad_duration_seconds
+        - spots_aired
+        - gross_media_cost
+        - net_media_cost
+
+value_standardization:
+  currency_aliases:
+    CAD: CAD
+    CAD$: CAD
+    USD: USD
+    US$: USD
+
+  date_formats:
+    Meta: &shared_date_formats
+      - "yyyy-MM-dd"
+      - "d-MMM-yyyy"
+      - "MMM d, yyyy"
+      - "M/d/yyyy"
+      - "d/M/yyyy"
+
+    Pinterest: *shared_date_formats
+    Google Ads: *shared_date_formats
+    Flyers: *shared_date_formats
+    TV: *shared_date_formats
+    Radio: *shared_date_formats
+
+  campaign_lookup:
+    master_key: campaign_id
+    master_name: campaign_name
+    source_pattern: '^CMP-[0-9]+$'
+    replace_pattern: '^CMP-'
+    replacement: 'CMP'
+
+  province_aliases:
+    alb: Alberta
+    alta: Alberta
+    "b.c.": British Columbia
+    "n.b.": New Brunswick
+    newfoundland: Newfoundland and Labrador
+    "newfoundland & labrador": Newfoundland and Labrador
+    nfld: Newfoundland and Labrador
+    "n.s.": Nova Scotia
+    "ont.": Ontario
+    ontarioo: Ontario
+    "p.e.i.": Prince Edward Island
+    pei: Prince Edward Island
+    "prince edward is.": Prince Edward Island
+    "que.": Quebec
+    québec: Quebec
+    sask: Saskatchewan
+
+  banner_aliases:
+    farmboy: Farm Boy
+    food land: Foodland
+    fresh co: FreshCo
+    "i.g.a.": IGA
+    iga quebec: IGA
+    iga-extra: IGA Extra
+    igaextra: IGA Extra
+    safe way: Safeway
+    safeway canada: Safeway
+    sobey: Sobeys
+    "sobey's": Sobeys
+    sobeys capital: Sobeys
+    sobeys express: Sobeys
+    sobeys group: Sobeys
+    sobeys inc: Sobeys
+    "sobeys inc.": Sobeys
+    thriftyfood: Thrifty Foods
+    thriftyfoods: Thrifty Foods
+
+  amount_formats:
+    Meta:
+      spend_amount: &shared_amount_format
+        prefix_pattern: '^([+-]?)(?:CAD\s+|C\$\s*|\$\s*)'
+        number_pattern: '^[+-]?(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)(?:\.[0-9]{1,2})?$'
+        target_type: 'DECIMAL(18, 2)'
+
+    Pinterest:
+      spend_amount: *shared_amount_format
+
+    Google Ads:
+      spend_amount: *shared_amount_format
+
+    Flyers:
+      distribution_cost: *shared_amount_format
+      printing_cost: *shared_amount_format
+
+    TV:
+      gross_media_cost: *shared_amount_format
+      net_media_cost: *shared_amount_format
+
+    Radio:
+      gross_media_cost: *shared_amount_format
+      net_media_cost: *shared_amount_format
+
+  spend_defaults:
+    missing_amount: "0.00"
+    missing_currency: CAD
+
+  fx_conversion:
+    target_currency: CAD
+    convertible_currencies: [USD, EUR]
+
+fiscal_calendar:
+  years:
+    - fiscal_year: 2024
+      start_date: "2023-05-07"
+      end_date: "2024-05-04"
+
+    - fiscal_year: 2025
+      start_date: "2024-05-05"
+      end_date: "2025-05-03"
