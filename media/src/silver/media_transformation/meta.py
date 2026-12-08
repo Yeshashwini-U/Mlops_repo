@@ -22,7 +22,6 @@ from media.src.silver.common.duplicate_handling import (
 from media.src.silver.common.value_standardization import (
     apply_spend_rules,
     convert_spend_to_cad,
-    fill_fx_rates,
     standardize_amounts,
     standardize_values,
 )
@@ -40,7 +39,6 @@ def clean_meta(
     df: DataFrame,
     campaign_master: DataFrame,
     province_banner: DataFrame,
-    fx_rates: DataFrame,
 ) -> tuple[DataFrame, DataFrame]:
     """Return clean Silver rows and quarantined Meta rows."""
     amount_columns = ["spend_amount"]
@@ -56,7 +54,7 @@ def clean_meta(
     checked = validate_province_banner_pair(checked, province_banner)
     checked = standardize_amounts(checked, "Meta")
     checked = apply_spend_rules(checked, amount_columns)
-    checked = convert_spend_to_cad(checked, fx_rates)
+    checked = convert_spend_to_cad(checked)
 
     silver, quarantine = split_quarantine(checked, standardized.columns)
 
@@ -81,7 +79,6 @@ def main() -> None:
     parser.add_argument("--source-path", required=True)
     parser.add_argument("--campaign-table", required=True)
     parser.add_argument("--province-banner-table", required=True)
-    parser.add_argument("--fx-rates-table", required=True)
     parser.add_argument("--silver-table", required=True)
     parser.add_argument("--quarantine-table", required=True)
     parser.add_argument("--audit-table")
@@ -97,10 +94,9 @@ def main() -> None:
         raw = read_meta_csv(spark, args.source_path)
         campaign_master = spark.table(args.campaign_table)
         province_banner = spark.table(args.province_banner_table)
-        fx_rates = fill_fx_rates(spark.table(args.fx_rates_table))
 
         silver, quarantine = clean_meta(
-            raw, campaign_master, province_banner, fx_rates
+            raw, campaign_master, province_banner
         )
 
         silver.write.format("delta").mode("overwrite").saveAsTable(

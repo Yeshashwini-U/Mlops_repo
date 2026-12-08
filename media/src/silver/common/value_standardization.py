@@ -159,107 +159,61 @@ def apply_spend_rules(
 
     return df
 
-
-def fill_fx_rates(
-    fx_rates: DataFrame,
-    config_path: str | Path = MEDIA_CONFIG,
-) -> DataFrame:
-    """Carry published exchange rates forward across fiscal calendar dates."""
-    from pyspark.sql import Window
-    with Path(config_path).open(encoding="utf-8") as config_file:
-        years = yaml.safe_load(config_file)["fiscal_calendar"]["years"]
-    start_date = min(year["start_date"] for year in years)
-    end_date = max(year["end_date"] for year in years)
-    keys = ["rate_date", "source_currency"]
-    rates = fx_rates.select(*keys, "cad_per_unit").dropna().distinct()
-    if rates.groupBy(*keys).count().filter(F.col("count") > 1).take(1):
-        raise ValueError("FX reference has conflicting rates for a date and currency.")
-
-    # Keep earlier published dates available to seed the fiscal calendar.
-    first_rate_date = rates.agg(F.min("rate_date").alias("first_rate_date"))
-    calendar = first_rate_date.select(
-        F.explode(
-            F.sequence(
-                F.least(F.col("first_rate_date"), F.lit(start_date).cast("date")),
-                F.lit(end_date).cast("date"),
-            )
-        ).alias("rate_date")
-    ).crossJoin(rates.select("source_currency").distinct())
-
-    prior_dates = (
-        Window.partitionBy("source_currency")
-        .orderBy("rate_date")
-        .rowsBetween(Window.unboundedPreceding, Window.currentRow)
-    )
-
-    return (
-        calendar.join(rates, keys, "left")
-        .withColumn(
-            "cad_per_unit",
-            F.last("cad_per_unit", ignorenulls=True).over(prior_dates),
-        )
-        .filter(F.col("rate_date") >= F.lit(start_date).cast("date"))
-    )
-
-
 def convert_spend_to_cad(
     df: DataFrame,
-    fx_rates: DataFrame,
     config_path: str | Path = MEDIA_CONFIG,
 ) -> DataFrame:
-    """Convert supported foreign spend using date-specific CAD rates."""
+    """Convert foreign spend using fiscal-year rates from media.yml."""
     with Path(config_path).open(encoding="utf-8") as config_file:
-        rule = yaml.safe_load(config_file)["value_standardization"]["fx_conversion"]
+        config = yaml.safe_load(config_file)
 
-    target = rule["target_currency"]
-    convertible = rule["convertible_currencies"]
+    fx = config["value_standardization"]["fx_conversion"]
+    target = fx["target_currency"]
+    currencies = fx["convertible_currencies"]
 
-    rates = (
-        fx_rates.select(
-            F.expr("try_cast(rate_date AS DATE)").alias("spend_date"),
-            F.upper(F.trim("source_currency")).alias("currency_code"),
-            F.expr("try_cast(cad_per_unit AS DECIMAL(18, 8))").alias("_cad_rate"),
-        )
-        .filter(
-            F.col("spend_date").isNotNull()
-            & F.col("currency_code").isin(*convertible)
-            & (F.col("_cad_rate") > 0)
-        )
-        .distinct()
-    )
+    rate_cases = []
+    for period in config["fiscal_calendar"]["years"]:
+        year = period["fiscal_year"]
+        for currency in currencies:
+            rate = fx["fixed_rates"][year][currency]
+            rate_cases.append(
+                F.when(
+                    (F.col("fiscal_year") == year)
+                    & (F.col("currency_code") == currency),
+                    F.lit(str(rate)).cast("decimal(18,8)"),
+                )
+            )
 
-    if rates.groupBy("spend_date", "currency_code").count().filter(
-        F.col("count") > 1
-    ).take(1):
-        raise ValueError("FX reference has conflicting rates for a date and currency.")
+    eligible = F.col("currency_code").isin(*currencies) & (F.col("spend_amount") >= 0)
 
     checked = (
         df.withColumn("currency_before_fx", F.col("currency_code"))
         .withColumn("amount_before_fx", F.col("spend_amount"))
-        .join(rates, ["spend_date", "currency_code"], "left")
-    )
-
-    needs_fx = F.col("currency_before_fx").isin(*convertible)
-    eligible = needs_fx & (F.col("spend_amount") >= 0)
-
-    checked = checked.withColumn(
-        "_cad_amount",
-        F.when(
-            eligible & F.col("_cad_rate").isNotNull(),
-            F.expr("try_cast(round(spend_amount * _cad_rate, 2) AS DECIMAL(18, 2))"),
-        ),
+        .withColumn("_cad_rate", F.coalesce(*rate_cases))
+        .withColumn(
+            "_cad_amount",
+            F.when(
+                eligible & (F.col("_cad_rate") > 0),
+                F.expr(
+                    "try_cast(round(spend_amount * _cad_rate, 2) AS DECIMAL(18, 2))"
+                ),
+            ),
+        )
     )
 
     return (
         checked.withColumn(
             "fx_quarantine_reason",
             F.when(
-                ~F.col("currency_before_fx").isin(target, *convertible),
+                ~F.col("currency_before_fx").isin(target, *currencies),
                 F.lit("currency_unsupported"),
             )
-            .when(eligible & F.col("_cad_rate").isNull(), F.lit("fx_rate_missing"))
             .when(
-                eligible & F.col("_cad_rate").isNotNull() & F.col("_cad_amount").isNull(),
+                eligible & (F.col("_cad_rate").isNull() | (F.col("_cad_rate") <= 0)),
+                F.lit("fx_rate_missing"),
+            )
+            .when(
+                eligible & F.col("_cad_amount").isNull(),
                 F.lit("fx_amount_invalid"),
             ),
         )

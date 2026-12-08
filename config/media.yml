@@ -169,6 +169,13 @@ value_standardization:
   fx_conversion:
     target_currency: CAD
     convertible_currencies: [USD, EUR]
+    fixed_rates:
+      2024:
+        USD: "1.35"
+        EUR: "1.46"
+      2025:
+        USD: "1.39"
+        EUR: "1.49"
 
 fiscal_calendar:
   years:
