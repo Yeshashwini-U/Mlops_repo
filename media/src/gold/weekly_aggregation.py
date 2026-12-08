@@ -1,14 +1,22 @@
 """Aggregate validated media spend by day and fiscal week."""
 
+import argparse
 from pathlib import Path
 
 import yaml
-from pyspark.sql import DataFrame
+from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
+
+from utils.audit import write_audit
+from utils.logger import get_logger
 
 
 MEDIA_CONFIG = Path(__file__).resolve().parents[3] / "config" / "media.yml"
 SPEND_KEYS = ("campaign_id", "banner", "province")
+
+PIPELINE = "media"
+LAYER = "gold"
+TASK = "aggregate_meta_spend"
 
 
 def aggregate_daily_spend(silver: DataFrame) -> DataFrame:
@@ -59,4 +67,66 @@ def aggregate_weekly_spend(
         .groupBy("fiscal_year", "fiscal_week", "week_start", "week_end", *SPEND_KEYS)
         .agg(F.sum("daily_spend_cad").alias("weekly_spend_cad"))
     )
-    
+
+
+def main() -> None:
+    """Run the Meta Gold stage as a Python script task."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--silver-table", required=True)
+    parser.add_argument("--gold-table", required=True)
+    parser.add_argument("--audit-table")
+    args = parser.parse_args()
+
+    logger = get_logger(PIPELINE, LAYER, TASK)
+    spark = SparkSession.builder.appName("Media Gold - Meta").getOrCreate()
+
+    try:
+        logger.info("Starting Meta daily and fiscal weekly aggregation")
+
+        silver = spark.table(args.silver_table)
+        daily = aggregate_daily_spend(silver)
+        weekly = aggregate_weekly_spend(daily)
+
+        silver_total = silver.agg(F.sum("spend_amount")).first()[0]
+        daily_total = daily.agg(F.sum("daily_spend_cad")).first()[0]
+        weekly_total = weekly.agg(F.sum("weekly_spend_cad")).first()[0]
+
+        if silver_total is None or not (silver_total == daily_total == weekly_total):
+            raise ValueError(
+                "Meta spend did not reconcile: "
+                f"Silver={silver_total}, daily={daily_total}, weekly={weekly_total}"
+            )
+
+        weekly.write.format("delta").mode("overwrite").saveAsTable(args.gold_table)
+
+        weekly_count = spark.table(args.gold_table).count()
+        message = (
+            f"Weekly rows={weekly_count:,}, reconciled spend CAD={weekly_total:,.2f}"
+        )
+        logger.info("%s", message)
+
+        if args.audit_table:
+            write_audit(
+                spark, args.audit_table, PIPELINE, LAYER, TASK,
+                "SUCCESS", weekly_count, message,
+            )
+
+    except Exception as error:
+        logger.exception("Meta Gold task failed")
+
+        if args.audit_table:
+            try:
+                write_audit(
+                    spark, args.audit_table, PIPELINE, LAYER, TASK,
+                    "FAILED", 0, str(error),
+                )
+            except Exception:
+                logger.exception("Could not write the Meta Gold failure audit")
+
+        raise
+    finally:
+        spark.stop()
+
+
+if __name__ == "__main__":
+    main()
