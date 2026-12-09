@@ -1,8 +1,37 @@
 ---
 name: data-validation
-description: Validate Databricks datasets, schemas, data quality, reconciliation and project business rules; develop deterministic checks and tests.
+description: >
+  Validate data quality, schemas, transformations, business
+  rules, and pipeline outputs exclusively within the Mlops_repo repository. Use for null checks, duplicate
+  checks, data reconciliation, integration testing, end-to-end
+  testing, and Bronze, Silver, and Gold layer validation.
+  Do not use for unrelated repositories or projects.
 ---
+## Repository Scope and Activation Restrictions
 
+This skill is exclusively designed for the Sobeys Marketing
+Mix Modelling (MMM) project within the Mlops_repo repository.
+
+### Activation Requirements
+
+- Verify that the target project is Mlops_repo before applying
+  this skill.
+- Follow the repository-level AGENTS.md instructions.
+- Apply this skill to the Geography pipeline, Media pipeline,
+  and future pipelines within Mlops_repo.
+- Use the existing repository code, configurations, documentation,
+  and verified runtime information as authoritative sources.
+
+### Restrictions
+
+- Do not apply this skill to unrelated repositories.
+- Do not transfer Sobeys-specific business logic to other projects.
+- Do not access or modify unrelated repository files.
+- Do not assume repository context solely from the user's identity
+  or previous conversations.
+- Manual skill invocation does not override repository restrictions.
+- If repository context cannot be verified, stop applying this
+  skill and request clarification.
 # Data Validation
 
 ## Workflow

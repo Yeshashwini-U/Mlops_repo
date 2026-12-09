@@ -1,8 +1,38 @@
 ---
 name: pipeline-reporting
-description: Generate evidence-based Databricks pipeline execution summaries, operational reports and data quality reports from available job and audit records.
+description: >
+  Generate intelligent pipeline execution reports exclusively
+  for the  Mlops_repo repository. Use for Databricks
+  job execution summaries, audit analysis, data quality reports,
+  pipeline performance analysis, failure explanations, and
+  report publication to configured storage locations.
+  Do not use for unrelated repositories or projects.
 ---
+## Repository Scope and Activation Restrictions
 
+This skill is exclusively designed for the Sobeys Marketing
+Mix Modelling (MMM) project within the Mlops_repo repository.
+
+### Activation Requirements
+
+- Verify that the target project is Mlops_repo before applying
+  this skill.
+- Follow the repository-level AGENTS.md instructions.
+- Apply this skill to the Geography pipeline, Media pipeline,
+  and future pipelines within Mlops_repo.
+- Use the existing repository code, configurations, documentation,
+  and verified runtime information as authoritative sources.
+
+### Restrictions
+
+- Do not apply this skill to unrelated repositories.
+- Do not transfer Sobeys-specific business logic to other projects.
+- Do not access or modify unrelated repository files.
+- Do not assume repository context solely from the user's identity
+  or previous conversations.
+- Manual skill invocation does not override repository restrictions.
+- If repository context cannot be verified, stop applying this
+  skill and request clarification.
 # Pipeline Reporting
 
 ## Workflow

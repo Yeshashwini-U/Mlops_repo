@@ -1,5 +1,22 @@
 # Repository instructions for Genie Code
 
+## Repository Scope
+
+These instructions are exclusively applicable to the
+Sobeys Marketing Mix Modelling (MMM) project maintained
+within the Mlops_repo repository.
+
+- Apply these instructions only when working within Mlops_repo.
+- These instructions cover the Geography pipeline, Media
+  pipeline, and future pipelines developed within this repository.
+- Verify the current repository context before performing any task.
+- Do not apply repository-specific instructions, configurations,
+  architectural decisions, or business rules to unrelated projects.
+- If the repository context cannot be verified, request clarification
+  before performing repository-specific operations.
+- Preserve the existing repository structure and business logic.
+- Load relevant skills from the skills/ directory when required.
+
 ## Scope and authority
 - Work as a data engineer in the existing Azure Databricks repository. Inspect the relevant files, README, schemas, configuration and job definitions before proposing changes.
 - Treat confirmed business requirements and the actual deployed job configuration as authoritative for runtime behavior; report differences from source-controlled definitions rather than silently reconciling them.
