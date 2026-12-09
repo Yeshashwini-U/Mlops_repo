@@ -9,7 +9,7 @@ from pyspark.sql.types import StringType
 
 from media.src.bronze.meta_ingestion import read_meta_csv
 from media.src.bronze.pinterest_ingestion import read_pinterest_csv
-
+from media.src.bronze.google_ads_ingestion import read_google_ads_csv
 
 BRONZE_CASES = (
     (
@@ -23,6 +23,12 @@ BRONZE_CASES = (
         read_pinterest_csv,
         "pinterest_record_id_PK_SK,pin_campaign_id,pin_campaign_name,spend_date,"
         "province_name,pinterest_spend,retail_banner,currency_code",
+    ),
+    (
+        "Google Ads",
+        read_google_ads_csv,
+        "google_ads_record_id_PK_SK,campaign_id_NK,campaign_name,report_date,"
+        "province_name,amount_spent,currency_code,retail_banner",
     ),
 )
 
