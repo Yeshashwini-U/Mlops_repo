@@ -20,8 +20,10 @@ TASK = "aggregate_meta_spend"
 
 
 def aggregate_daily_spend(silver: DataFrame) -> DataFrame:
-    """Sum CAD spend by date, banner, and province."""
-    return silver.groupBy("spend_date", *SPEND_KEYS).agg(
+    """Sum nonzero CAD spend by date, banner, and province."""
+    nonzero_spend = silver.filter(F.col("spend_amount") != 0)
+
+    return nonzero_spend.groupBy("spend_date", *SPEND_KEYS).agg(
         F.sum("spend_amount").alias("daily_spend_cad"),
         F.array_sort(F.collect_set("campaign_id")).alias("campaign_ids"),
     )
