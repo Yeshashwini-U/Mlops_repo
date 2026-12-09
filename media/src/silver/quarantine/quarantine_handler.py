@@ -7,17 +7,22 @@ from pyspark.sql import functions as F
 def split_quarantine(
     df: DataFrame,
     silver_columns: list[str],
+    *,
+    additional_reasons: tuple[Column, ...] = (),
 ) -> tuple[DataFrame, DataFrame]:
     """Return accepted Silver rows and rejected rows with their reasons."""
-    checked = df.withColumn(
-        "quarantine_reasons",
-        _collect_reasons(df, silver_columns),
-    )
+    reasons = _collect_reasons(df, silver_columns)
+    if additional_reasons:
+        reasons = F.concat(
+            reasons,
+            F.array_compact(F.array(*additional_reasons)),
+        )
+
+    checked = df.withColumn("quarantine_reasons", reasons)
     has_reasons = F.size("quarantine_reasons") > 0
 
     silver = checked.filter(~has_reasons).select(*silver_columns)
     quarantine = checked.filter(has_reasons)
-
     return silver, quarantine
 
 
