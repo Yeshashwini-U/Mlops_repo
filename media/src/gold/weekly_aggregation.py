@@ -10,9 +10,9 @@ from pyspark.sql import functions as F
 from utils.audit import write_audit
 from utils.logger import get_logger
 
+from media.src.silver.common.column_standardization import MEDIA_CONFIG
 
-MEDIA_CONFIG = Path(__file__).resolve().parents[3] / "config" / "media.yml"
-SPEND_KEYS = ("campaign_id", "banner", "province")
+SPEND_KEYS = ("banner", "province")
 
 PIPELINE = "media"
 LAYER = "gold"
@@ -20,9 +20,10 @@ TASK = "aggregate_meta_spend"
 
 
 def aggregate_daily_spend(silver: DataFrame) -> DataFrame:
-    """Sum CAD spend by date, campaign, banner, and province."""
+    """Sum CAD spend by date, banner, and province."""
     return silver.groupBy("spend_date", *SPEND_KEYS).agg(
-        F.sum("spend_amount").alias("daily_spend_cad")
+        F.sum("spend_amount").alias("daily_spend_cad"),
+        F.array_sort(F.collect_set("campaign_id")).alias("campaign_ids"),
     )
 
 
@@ -65,7 +66,15 @@ def aggregate_weekly_spend(
     return (
         dated.select("*", "_fiscal_period.*")
         .groupBy("fiscal_year", "fiscal_week", "week_start", "week_end", *SPEND_KEYS)
-        .agg(F.sum("daily_spend_cad").alias("weekly_spend_cad"))
+        .agg(
+            F.sum("daily_spend_cad").alias("weekly_spend_cad"),
+            F.concat_ws(
+                ", ",
+                F.array_sort(
+                    F.array_distinct(F.flatten(F.collect_list("campaign_ids")))
+                ),
+            ).alias("campaign_id"),
+        )
     )
 
 

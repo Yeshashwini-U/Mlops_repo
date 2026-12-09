@@ -81,10 +81,13 @@ value_standardization:
   date_formats:
     Meta: &shared_date_formats
       - "yyyy-MM-dd"
+      - "dd-MM-yyyy"
+      - "dd-MMM-yy"
       - "d-MMM-yyyy"
       - "MMM d, yyyy"
       - "M/d/yyyy"
       - "d/M/yyyy"
+
 
     Pinterest: *shared_date_formats
     Google Ads: *shared_date_formats
