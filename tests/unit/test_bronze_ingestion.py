@@ -1,26 +1,38 @@
-"""Test the Meta Bronze CSV reader with local Spark."""
+"""Test media Bronze CSV readers with local Spark."""
 
 import tempfile
 import unittest
 from pathlib import Path
 
 from pyspark.sql import SparkSession
+from pyspark.sql.types import StringType
 
 from media.src.bronze.meta_ingestion import read_meta_csv
+from media.src.bronze.pinterest_ingestion import read_pinterest_csv
 
 
-HEADER = (
-    "meta_record_id_PK_SK,campaign_id,campaign_name,spend_date,"
-    "province_name,amount_spent,retail_banner,currency_code"
+BRONZE_CASES = (
+    (
+        "Meta",
+        read_meta_csv,
+        "meta_record_id_PK_SK,campaign_id,campaign_name,spend_date,"
+        "province_name,amount_spent,retail_banner,currency_code",
+    ),
+    (
+        "Pinterest",
+        read_pinterest_csv,
+        "pinterest_record_id_PK_SK,pin_campaign_id,pin_campaign_name,spend_date,"
+        "province_name,pinterest_spend,retail_banner,currency_code",
+    ),
 )
 
 
-class MetaIngestionTest(unittest.TestCase):
+class BronzeIngestionTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.spark = (
             SparkSession.builder.master("local[1]")
-            .appName("Meta Bronze tests")
+            .appName("Media Bronze ingestion tests")
             .getOrCreate()
         )
 
@@ -29,6 +41,7 @@ class MetaIngestionTest(unittest.TestCase):
         cls.spark.stop()
 
     def test_preserves_raw_values(self):
+        raw_row = '001,CMP002,"Weekly, Deals",2023-07-13,Québec,001.50,IGA Extra,CAD'
         expected = (
             "001",
             "CMP002",
@@ -40,23 +53,26 @@ class MetaIngestionTest(unittest.TestCase):
             "CAD",
         )
 
-        with tempfile.TemporaryDirectory() as folder:
-            source = Path(folder) / "Meta.csv"
-            raw_csv = (
-                HEADER + '\n001,CMP002,"Weekly, Deals",2023-07-13,'
-                "Québec,001.50,IGA Extra,CAD\n"
-            )
-            source.write_bytes(raw_csv.encode("windows-1252"))
+        for platform, read_csv, header in BRONZE_CASES:
+            with self.subTest(platform=platform), tempfile.TemporaryDirectory() as folder:
+                source = Path(folder) / f"{platform}.csv"
+                source.write_bytes(f"{header}\n{raw_row}\n".encode("windows-1252"))
 
-            records = read_meta_csv(self.spark, str(source))
+                records = read_csv(self.spark, str(source))
 
-            self.assertEqual(records.columns, HEADER.split(","))
-            self.assertEqual(tuple(records.first()), expected)
+                self.assertEqual(records.columns, header.split(","))
+                self.assertTrue(
+                    all(isinstance(field.dataType, StringType) for field in records.schema)
+                )
+                self.assertEqual([tuple(row) for row in records.collect()], [expected])
 
     def test_rejects_unexpected_header(self):
-        with tempfile.TemporaryDirectory() as folder:
-            source = Path(folder) / "Meta.csv"
-            source.write_text("wrong_header\nvalue\n", encoding="ascii")
+        for platform, read_csv, header in BRONZE_CASES:
+            with self.subTest(platform=platform), tempfile.TemporaryDirectory() as folder:
+                source = Path(folder) / f"{platform}.csv"
+                wrong_header = header.replace("currency_code", "unexpected_currency")
+                row = "001,CMP002,Weekly Deals,2023-07-13,Quebec,001.50,IGA Extra,CAD"
+                source.write_text(f"{wrong_header}\n{row}\n", encoding="ascii")
 
-            with self.assertRaisesRegex(ValueError, "Unexpected Meta CSV header"):
-                read_meta_csv(self.spark, str(source))
+                with self.assertRaisesRegex(ValueError, "Unexpected .* CSV header"):
+                    read_csv(self.spark, str(source))
