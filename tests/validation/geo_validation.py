@@ -7,9 +7,9 @@ VALIDATIONS PERFORMED:
 
 1. Verify that the configured ADLS path is valid.
 2. Verify that the published CSV is available and readable.
-3. Verify that the CSV contains exactly five required columns.
+3. Verify that the CSV contains exactly six required columns.
 4. Ensure the published dataset is not empty.
-5. Check for null or blank values in required columns.
+5. Check for null or blank values in the original required columns.
 6. Ensure every store ID is unique.
 7. Verify that store weights are numeric and between 0 and 100.
 8. Verify that store weights total 100% within each province.
@@ -48,6 +48,7 @@ expected_columns = [
     "city_name",
     "province_name",
     "fsa",
+    "banner",
     "store_weight"
 ]
 

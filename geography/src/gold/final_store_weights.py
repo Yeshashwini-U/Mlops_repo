@@ -13,10 +13,11 @@ OUTPUT COLUMNS:
     city_name
     province_name
     fsa
+    banner
     store_weight
 
 VALIDATIONS:
-    1. Final output columns must not contain NULL or NaN values.
+    1. Existing output columns must not contain NULL or NaN values.
     2. Each store_id must appear only once.
     3. Store weights within each province must sum to 100%.
     4. Final output must contain at least one record.
@@ -50,8 +51,8 @@ try:
     # VALIDATION 1: NULL AND INVALID OUTPUT VALUES
     # -----------------------------------------------------
 
-    # Ensure all five columns required by the Media pipeline
-    # contain valid, non-null values.
+    # Ensure the original five columns required by the Media
+    # pipeline contain valid, non-null values.
     if spark.sql(f"""
         SELECT store_id
         FROM {source}
@@ -96,7 +97,7 @@ try:
     # PREPARE FINAL OUTPUT
     # -----------------------------------------------------
 
-    # Select only the five columns required by the Media pipeline.
+    # Select only the six columns required by the Media pipeline.
     # Convert store_id to STRING to maintain the expected data type.
     result = spark.sql(f"""
         SELECT
@@ -104,6 +105,7 @@ try:
             city_name,
             province_name,
             fsa,
+            banner,
             store_weight
         FROM {source}
     """)

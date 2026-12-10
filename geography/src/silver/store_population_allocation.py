@@ -2,7 +2,8 @@
 
 """
 PURPOSE:
-    Allocate FSA population to individual stores based on store size.
+    Allocate FSA population to individual stores based on store size
+    and retain the store banner for downstream Media processing.
 
 FORMULA:
     Store Population = FSA Population *
@@ -17,6 +18,15 @@ INPUT TABLES:
 
 OUTPUT TABLE:
     silver.store_population_allocation
+
+OUTPUT COLUMNS:
+    store_id
+    city_name
+    province_id
+    province_name
+    fsa
+    banner
+    store_population
 
 VALIDATIONS:
     1. Ensure every store has a valid geographical mapping.
@@ -48,10 +58,12 @@ try:
     # DERIVE STORE GEOGRAPHICAL INFORMATION
     # -----------------------------------------------------
 
-    # Store Master contains only store_id, fsa and store_size.
+    # Store Master contains store_id, fsa, store_size and banner.
     #
     # Retrieve city and province information through
     # the existing geographical reference tables.
+    #
+    # Retain the banner column for downstream processing.
 
     store_geography = spark.sql(f"""
         SELECT DISTINCT
@@ -61,6 +73,7 @@ try:
             c.province_id,
             p.province_name,
             UPPER(TRIM(s.fsa)) AS fsa,
+            s.banner,
             s.store_size
         FROM {catalog}.silver.store_master_clean s
 
@@ -171,6 +184,8 @@ try:
     #
     # Allocate FSA population to individual stores based
     # on their proportion of the total store size.
+    #
+    # Retain banner as a descriptive store attribute.
 
     result = spark.sql(f"""
         WITH store_data AS (
@@ -180,6 +195,7 @@ try:
                 province_id,
                 province_name,
                 fsa,
+                banner,
                 store_size,
 
                 SUM(store_size) OVER (
@@ -195,6 +211,7 @@ try:
             s.province_id,
             s.province_name,
             s.fsa,
+            s.banner,
 
             f.fsa_population * s.store_size
                 / s.total_fsa_store_size
@@ -214,6 +231,9 @@ try:
 
     # Replace the previous store population allocation
     # with the latest calculated population.
+    #
+    # overwriteSchema allows the new banner column
+    # to be included in the existing Delta table.
 
     (
         result.write.format("delta")

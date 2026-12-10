@@ -4,6 +4,7 @@
 PURPOSE:
     Calculate the percentage weight of each store within its province.
     These weights are used to allocate province-level media expenditure.
+    Retain the store banner for downstream Media processing.
 
 FORMULA:
     Store Weight = (Store Population / Total Province Store Population) * 100
@@ -14,6 +15,15 @@ INPUT TABLE:
 OUTPUT TABLE:
     gold.province_store_weight
 
+OUTPUT COLUMNS:
+    store_id
+    city_name
+    province_id
+    province_name
+    fsa
+    banner
+    store_weight
+
 VALIDATIONS:
     1. Store population must not contain NULL, NaN or negative values.
     2. Total allocated store population within each province must be positive.
@@ -23,11 +33,13 @@ VALIDATIONS:
 from utils.logger import get_logger
 from utils.audit import write_audit
 
+
 # Retrieve the catalog name from the Databricks workflow.
 dbutils.widgets.text("catalog", "")
 catalog = dbutils.widgets.get("catalog")
 
 logger = get_logger("geography", "gold", "province_store_weight")
+
 
 try:
     logger.info("Province store weight calculation started")
@@ -70,6 +82,9 @@ try:
     #
     # Divide each store's population by its province total
     # and multiply by 100 to obtain its percentage weight.
+    #
+    # Retain banner as a descriptive store attribute.
+
     result = spark.sql(f"""
         SELECT
             store_id,
@@ -77,6 +92,7 @@ try:
             province_id,
             province_name,
             fsa,
+            banner,
             store_population * 100.0 /
                 SUM(store_population) OVER (
                     PARTITION BY province_id
@@ -99,9 +115,14 @@ try:
     # -----------------------------------------------------
 
     # Replace the previous Gold table with the latest store weights.
+    #
+    # overwriteSchema allows the new banner column
+    # to be included in the existing Delta table.
+
     (
         result.write.format("delta")
         .mode("overwrite")
+        .option("overwriteSchema", "true")
         .saveAsTable(f"{catalog}.gold.province_store_weight")
     )
 
@@ -121,6 +142,7 @@ try:
         "SUCCESS",
         row_count
     )
+
 
 except Exception:
 
