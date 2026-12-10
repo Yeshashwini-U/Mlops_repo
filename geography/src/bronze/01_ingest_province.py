@@ -3,7 +3,7 @@
 """
 PURPOSE:
     Physically ingest the original Province CSV from ADLS
-    into the Bronze Unity Catalog Volume.
+    into the Bronze Unity Catalog Managed Volume.
 
 INPUT:
     PROVINCE.csv
@@ -68,7 +68,7 @@ try:
                 )
 
     # Physically copy the original CSV from ADLS
-    # into the Bronze Unity Catalog Volume.
+    # into the Bronze Unity Catalog Managed Volume.
     if not dbutils.fs.cp(source_path, bronze_file_path):
         raise RuntimeError("Province CSV ingestion failed")
 

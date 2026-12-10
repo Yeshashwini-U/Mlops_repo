@@ -13,14 +13,12 @@ from utils.hashing import detect_source_changes
 sources = ["province", "city", "city_fsa", "store_master"]
 
 dbutils.widgets.text("catalog", "")
-dbutils.widgets.text("bronze_adls_path", "")
 dbutils.widgets.text("bronze_volume_path", "")
 
 for source in sources:
     dbutils.widgets.text(f"{source}_path", "")
 
 catalog = dbutils.widgets.get("catalog")
-bronze_adls_path = dbutils.widgets.get("bronze_adls_path")
 bronze_volume_path = dbutils.widgets.get("bronze_volume_path")
 
 source_paths = {
@@ -33,23 +31,34 @@ source_paths = {
 if not catalog or not all(source_paths.values()):
     raise ValueError("Catalog and all Geography source paths are required")
 
-if not bronze_adls_path or not bronze_volume_path:
-    raise ValueError("Bronze ADLS and Volume paths are required")
+if not bronze_volume_path:
+    raise ValueError("Bronze Volume path is required")
 
 if not catalog.replace("_", "").isalnum():
     raise ValueError(f"Invalid catalog name: {catalog}")
 
+if bronze_volume_path.rstrip("/") != f"/Volumes/{catalog}/bronze/raw_data":
+    raise ValueError("Invalid Bronze Volume path")
 
-# Initialize schemas, Bronze Volume and control tables
+
+# Initialize schemas, Bronze Managed Volume and control tables
 try:
     for schema in ["bronze", "control", "silver", "gold"]:
         spark.sql(f"CREATE SCHEMA IF NOT EXISTS `{catalog}`.{schema}")
 
-    # Create the Bronze external Volume if it does not exist.
+    # Create the Bronze Managed Volume if it does not exist.
+    # Unity Catalog manages the underlying storage location.
     spark.sql(f"""
-        CREATE EXTERNAL VOLUME IF NOT EXISTS `{catalog}`.bronze.raw_data
-        LOCATION '{bronze_adls_path}'
+        CREATE VOLUME IF NOT EXISTS `{catalog}`.bronze.raw_data
     """)
+
+    # Ensure the existing Bronze Volume is a Managed Volume.
+    volume_details = spark.sql(f"""
+        DESCRIBE VOLUME `{catalog}`.bronze.raw_data
+    """).first()
+
+    if volume_details["volumeType"] != "MANAGED":
+        raise ValueError("Bronze raw_data must be a Managed Volume")
 
     spark.sql(f"""
         CREATE TABLE IF NOT EXISTS `{catalog}`.control.pipeline_audit (

@@ -3,7 +3,7 @@
 """
 PURPOSE:
     Physically ingest the original Store Master CSV from ADLS
-    into the Bronze Unity Catalog Volume.
+    into the Bronze Unity Catalog Managed Volume.
 
 INPUT:
     STORE MASTER.csv
@@ -68,7 +68,7 @@ try:
                 )
 
     # Physically copy the original CSV from ADLS
-    # into the Bronze Unity Catalog Volume.
+    # into the Bronze Unity Catalog Managed Volume.
     if not dbutils.fs.cp(source_path, bronze_file_path):
         raise RuntimeError("Store Master CSV ingestion failed")
 
