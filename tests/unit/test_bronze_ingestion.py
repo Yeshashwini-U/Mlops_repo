@@ -12,6 +12,7 @@ from media.src.bronze.flyers_ingestion import read_flyers_csv
 from media.src.bronze.google_ads_ingestion import read_google_ads_csv
 from media.src.bronze.meta_ingestion import read_meta_csv
 from media.src.bronze.pinterest_ingestion import read_pinterest_csv
+from media.src.bronze.radio_ingestion import read_radio_csv
 
 
 BRONZE_CASES = (
@@ -53,6 +54,27 @@ BRONZE_CASES = (
             "00100",
             "001.50",
             "002.50",
+            "CAD",
+        ),
+    ),
+    (
+        "Radio",
+        read_radio_csv,
+        "radio_record_id_PK_SK,campaign_id_NK,campaign_name,broadcast_date,"
+        "province_name,radio_station,ad_duration_seconds,spots_aired,"
+        "gross_media_cost,net_media_cost,retail_banner,currency_code",
+        (
+            "001",
+            "CMP002",
+            "Weekly, Deals",
+            "2023-07-13",
+            "Québec",
+            "Classic FM 96.1 - Montreal",
+            "030",
+            "003",
+            "00100.00",
+            "00080.00",
+            "IGA Extra",
             "CAD",
         ),
     ),
