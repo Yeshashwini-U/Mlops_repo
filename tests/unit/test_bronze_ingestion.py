@@ -13,7 +13,7 @@ from media.src.bronze.google_ads_ingestion import read_google_ads_csv
 from media.src.bronze.meta_ingestion import read_meta_csv
 from media.src.bronze.pinterest_ingestion import read_pinterest_csv
 from media.src.bronze.radio_ingestion import read_radio_csv
-
+from media.src.bronze.tv_ingestion import read_tv_csv
 
 BRONZE_CASES = (
     (
@@ -71,6 +71,26 @@ BRONZE_CASES = (
             "Québec",
             "Classic FM 96.1 - Montreal",
             "030",
+            "003",
+            "00100.00",
+            "00080.00",
+            "IGA Extra",
+            "CAD",
+        ),
+    ),
+    (
+        "TV",
+        read_tv_csv,
+        "tv_record_id_PK_SK,campaign_id_NK,campaign_name,broadcast_date,"
+        "province_name,tv_network,spots_aired,gross_media_cost,net_media_cost,"
+        "retail_banner,currency_code",
+        (
+            "001",
+            "CMP002",
+            "Weekly, Deals",
+            "2023-07-13",
+            "Québec",
+            "C.B.C.",
             "003",
             "00100.00",
             "00080.00",
