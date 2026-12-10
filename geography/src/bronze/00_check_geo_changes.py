@@ -54,10 +54,16 @@ try:
 
     # Ensure the existing Bronze Volume is a Managed Volume.
     volume_details = spark.sql(f"""
-        DESCRIBE VOLUME `{catalog}`.bronze.raw_data
+        SELECT VOLUME_TYPE AS volume_type
+        FROM `{catalog}`.information_schema.volumes
+        WHERE VOLUME_SCHEMA = 'bronze'
+          AND VOLUME_NAME = 'raw_data'
     """).first()
 
-    if volume_details["volumeType"] != "MANAGED":
+    if volume_details is None:
+        raise ValueError("Bronze raw_data Volume not found")
+
+    if volume_details["volume_type"] != "MANAGED":
         raise ValueError("Bronze raw_data must be a Managed Volume")
 
     spark.sql(f"""
