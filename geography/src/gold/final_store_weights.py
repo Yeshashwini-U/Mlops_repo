@@ -31,8 +31,10 @@ from utils.audit import write_audit
 
 
 # Retrieve the catalog name and ADLS output path from the workflow.
+# Retrieve workflow parameters.
 dbutils.widgets.text("catalog", "")
 dbutils.widgets.text("gold_adls_path", "")
+dbutils.widgets.text("source_hashes", "")
 
 catalog = dbutils.widgets.get("catalog")
 gold_adls_path = dbutils.widgets.get("gold_adls_path")
