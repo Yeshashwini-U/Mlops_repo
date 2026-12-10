@@ -2,38 +2,40 @@
 
 """
 PURPOSE:
-    Register the original Store Master CSV from ADLS
-    as a Bronze Unity Catalog external CSV table.
+    Physically ingest the original Store Master CSV from ADLS
+    into the Bronze Unity Catalog Volume.
 
 INPUT:
     STORE MASTER.csv
 
 OUTPUT:
-    bronze.store_master
+    bronze.raw_data/STORE MASTER.csv
 
 OPERATIONS:
-    1. Read the original CSV from ADLS.
-    2. Register the CSV as an external table.
-    3. Maintain execution logs and audit records.
-    4. Handle execution failures.
+    1. Retrieve workflow parameters.
+    2. Remove the previous Bronze CSV if it exists.
+    3. Physically copy the original CSV into the Bronze Volume.
+    4. Maintain execution logs and audit records.
+    5. Handle execution failures.
 
 NOTE:
-    No data cleaning, validation, standardization or transformation
-    is performed in Bronze.
-    The original CSV file is not copied, moved or modified.
-    All columns are registered as STRING.
+    The original CSV format and contents are preserved.
+    No external table registration, data cleaning,
+    transformation or Delta conversion is performed.
 """
 
 from utils.logger import get_logger
 from utils.audit import write_audit
 
 
-# Retrieve the catalog name and Store Master CSV path from the workflow.
+# Retrieve workflow parameters.
 dbutils.widgets.text("catalog", "")
 dbutils.widgets.text("store_master_path", "")
+dbutils.widgets.text("bronze_volume_path", "")
 
 catalog = dbutils.widgets.get("catalog")
 source_path = dbutils.widgets.get("store_master_path")
+bronze_volume_path = dbutils.widgets.get("bronze_volume_path")
 
 logger = get_logger("geography", "bronze", "ingest_store_master")
 
@@ -43,50 +45,50 @@ try:
     logger.info("Store Master ingestion started")
 
     # -----------------------------------------------------
-    # READ SOURCE CSV
+    # PREPARE BRONZE STORAGE PATH
     # -----------------------------------------------------
 
-    # Read the original Store Master CSV directly from ADLS.
-    # Preserve the original column names and STRING data types.
-    df = (
-        spark.read
-        .option("header", "true")
-        .option("inferSchema", "false")
-        .csv(source_path)
+    if not catalog or not source_path or not bronze_volume_path:
+        raise ValueError("Required ingestion parameters are missing")
+
+    bronze_file_path = (
+        f"{bronze_volume_path.rstrip('/')}/STORE MASTER.csv"
     )
 
     # -----------------------------------------------------
-    # REGISTER BRONZE EXTERNAL TABLE
+    # PHYSICAL CSV INGESTION
     # -----------------------------------------------------
 
-    # Prepare the table schema using the original CSV column names.
-    # Numeric data type conversion will be performed in Silver.
-    columns_ddl = ", ".join(
-        f"`{name}` STRING" for name in df.columns
-    )
+    # Remove the previous Bronze CSV if it exists.
+    for file in dbutils.fs.ls(bronze_volume_path):
+        if file.name == "STORE MASTER.csv":
+            if not dbutils.fs.rm(bronze_file_path):
+                raise RuntimeError(
+                    "Unable to remove previous Store Master CSV"
+                )
 
-    target = f"{catalog}.bronze.store_master"
-
-    # Register the original CSV as a Unity Catalog external table.
-    # Retain the existing registration if the table already exists.
-    # No additional physical copy of the source CSV is created.
-    spark.sql(f"""
-        CREATE TABLE IF NOT EXISTS {target} ({columns_ddl})
-        USING CSV
-        OPTIONS (header 'true')
-        LOCATION '{source_path}'
-    """)
+    # Physically copy the original CSV from ADLS
+    # into the Bronze Unity Catalog Volume.
+    if not dbutils.fs.cp(source_path, bronze_file_path):
+        raise RuntimeError("Store Master CSV ingestion failed")
 
     # -----------------------------------------------------
     # SUCCESS LOGGING AND AUDITING
     # -----------------------------------------------------
 
-    # Count source records only for execution monitoring and auditing.
+    # Read the ingested CSV only to count records
+    # for execution monitoring and auditing.
+    df = (
+        spark.read
+        .option("header", "true")
+        .option("inferSchema", "false")
+        .csv(bronze_file_path)
+    )
+
     row_count = df.count()
 
     logger.info("Store Master ingestion completed: %s rows", row_count)
 
-    # Record successful ingestion in the pipeline audit table.
     write_audit(
         spark,
         f"{catalog}.control.pipeline_audit",
@@ -104,10 +106,8 @@ except Exception as error:
     # FAILURE LOGGING AND AUDITING
     # -----------------------------------------------------
 
-    # Record the execution error and its traceback.
     logger.exception("Store Master ingestion failed")
 
-    # Record the failure status and error message in the audit table.
     try:
         write_audit(
             spark,
@@ -121,8 +121,6 @@ except Exception as error:
         )
 
     except Exception:
-        # Prevent an audit failure from hiding the original error.
         logger.exception("Audit write failed")
 
-    # Propagate the original exception to mark the workflow task as failed.
     raise

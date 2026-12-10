@@ -13,11 +13,15 @@ from utils.hashing import detect_source_changes
 sources = ["province", "city", "city_fsa", "store_master"]
 
 dbutils.widgets.text("catalog", "")
+dbutils.widgets.text("bronze_adls_path", "")
+dbutils.widgets.text("bronze_volume_path", "")
 
 for source in sources:
     dbutils.widgets.text(f"{source}_path", "")
 
 catalog = dbutils.widgets.get("catalog")
+bronze_adls_path = dbutils.widgets.get("bronze_adls_path")
+bronze_volume_path = dbutils.widgets.get("bronze_volume_path")
 
 source_paths = {
     source: dbutils.widgets.get(f"{source}_path")
@@ -29,14 +33,23 @@ source_paths = {
 if not catalog or not all(source_paths.values()):
     raise ValueError("Catalog and all Geography source paths are required")
 
+if not bronze_adls_path or not bronze_volume_path:
+    raise ValueError("Bronze ADLS and Volume paths are required")
+
 if not catalog.replace("_", "").isalnum():
     raise ValueError(f"Invalid catalog name: {catalog}")
 
 
-# Initialize schemas and control tables
+# Initialize schemas, Bronze Volume and control tables
 try:
     for schema in ["bronze", "control", "silver", "gold"]:
         spark.sql(f"CREATE SCHEMA IF NOT EXISTS `{catalog}`.{schema}")
+
+    # Create the Bronze external Volume if it does not exist.
+    spark.sql(f"""
+        CREATE EXTERNAL VOLUME IF NOT EXISTS `{catalog}`.bronze.raw_data
+        LOCATION '{bronze_adls_path}'
+    """)
 
     spark.sql(f"""
         CREATE TABLE IF NOT EXISTS `{catalog}`.control.pipeline_audit (
@@ -62,7 +75,7 @@ except Exception as error:
     if "PERMISSION_DENIED" in str(error) or "Insufficient privileges" in str(error):
         raise PermissionError(
             f"Insufficient permissions to initialize catalog '{catalog}'. "
-            "Verify catalog, schema and table creation privileges."
+            "Verify catalog, schema, Volume and table creation privileges."
         ) from error
     raise
 
@@ -79,36 +92,40 @@ previous_hashes = {
 # Detect source file changes
 results = detect_source_changes(spark, source_paths, previous_hashes)
 
-any_geo_changed = any(result["changed"] for result in results.values())
+
+# Define the expected CSV files in the Bronze Volume
+bronze_files = {
+    "province": "PROVINCE.csv",
+    "city": "CITY.csv",
+    "city_fsa": "FSA.csv",
+    "store_master": "STORE MASTER.csv"
+}
 
 
-# Check whether Bronze table registration is required
-def bronze_registration_required(source_name, source_path):
-    table_name = f"{catalog}.bronze.{source_name}"
+# Retrieve physically ingested CSV files from the Bronze Volume
+existing_files = {
+    file.name
+    for file in dbutils.fs.ls(bronze_volume_path)
+    if file.isFile()
+}
 
-    if not spark.catalog.tableExists(table_name):
-        return True
 
-    details = {
-        row.col_name: row.data_type
-        for row in spark.sql(
-            f"DESCRIBE TABLE EXTENDED {table_name}"
-        ).collect()
-    }
-
-    return (
-        (details.get("Provider") or "").lower() != "csv"
-        or (details.get("Location") or "").rstrip("/") != source_path.rstrip("/")
-    )
+# Check whether physical Bronze ingestion is required
+def bronze_ingestion_required(source_name):
+    return bronze_files[source_name] not in existing_files
 
 
 # Publish individual ingestion flags
+ingestion_flags = {}
+
 for source_name, result in results.items():
-    registration_required = bronze_registration_required(
-        source_name, source_paths[source_name]
+
+    ingestion_required = (
+        result["changed"]
+        or bronze_ingestion_required(source_name)
     )
 
-    ingestion_required = result["changed"] or registration_required
+    ingestion_flags[source_name] = ingestion_required
 
     dbutils.jobs.taskValues.set(
         key=f"{source_name}_changed",
@@ -117,8 +134,8 @@ for source_name, result in results.items():
 
     if result["changed"]:
         status = "CHANGED"
-    elif registration_required:
-        status = "UNCHANGED (Bronze registration required)"
+    elif ingestion_required:
+        status = "UNCHANGED (Bronze ingestion required)"
     else:
         status = "UNCHANGED"
 
@@ -126,6 +143,8 @@ for source_name, result in results.items():
 
 
 # Publish the overall flag for Silver and Gold processing
+any_geo_changed = any(ingestion_flags.values())
+
 dbutils.jobs.taskValues.set(
     key="any_geo_changed",
     value=str(any_geo_changed).lower()

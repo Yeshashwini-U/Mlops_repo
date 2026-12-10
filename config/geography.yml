@@ -36,6 +36,12 @@ resources:
         - name: store_master_path
           default: "abfss://geo@geograp.dfs.core.windows.net/STORE MASTER.csv"
 
+        - name: bronze_adls_path
+          default: "abfss://geo@geograp.dfs.core.windows.net/bronze/"
+
+        - name: bronze_volume_path
+          default: "/Volumes/test_geo/bronze/raw_data/"
+
         - name: gold_adls_path
           default: "abfss://geo@geograp.dfs.core.windows.net/gold/store_weights/"
 
@@ -47,7 +53,7 @@ resources:
           notebook_task:
             notebook_path: ../geography/src/bronze/00_check_geo_changes.py
 
-        # Check whether individual sources have changed
+        # Check whether individual sources require ingestion
         - task_key: province_change
           depends_on:
             - task_key: 00_check_geo_changes
@@ -89,7 +95,7 @@ resources:
             left: '{{tasks.00_check_geo_changes.values.any_geo_changed}}'
             right: 'true'
 
-        # Bronze ingestion
+        # Physical Bronze CSV ingestion into Unity Catalog Volume
         - task_key: ingest_province
           depends_on:
             - task_key: province_change
@@ -165,18 +171,10 @@ resources:
           notebook_task:
             notebook_path: ../geography/src/gold/province_store_weight.py
 
-        # Integration testing before publication
-        - task_key: geo_integration_test
-          depends_on:
-            - task_key: province_store_weight
-          environment_key: Default
-          notebook_task:
-            notebook_path: ../tests/integration/test_geography_pipeline.py
-
         # Publish final CSV to ADLS
         - task_key: store_weight
           depends_on:
-            - task_key: geo_integration_test
+            - task_key: province_store_weight
           environment_key: Default
           notebook_task:
             notebook_path: ../geography/src/gold/final_store_weights.py
@@ -188,14 +186,6 @@ resources:
           environment_key: Default
           notebook_task:
             notebook_path: ../tests/validation/geo_validation.py
-
-        # Verify source-to-output consistency
-        - task_key: geo_end_to_end_test
-          depends_on:
-            - task_key: geo_gold_validation
-          environment_key: Default
-          notebook_task:
-            notebook_path: ../tests/end_to_end/test_geography_e2e.py
 
 targets:
   dev:

@@ -2,7 +2,8 @@
 
 """
 PURPOSE:
-    Clean Geography reference data and save it as Silver Delta tables.
+    Clean Geography reference data from the Bronze Volume
+    and save it as Silver Delta tables.
 
 CLEANING OPERATIONS:
     1. Remove leading and trailing spaces from column names.
@@ -12,11 +13,11 @@ CLEANING OPERATIONS:
     5. Save cleaned data as Silver Delta tables.
     6. Maintain execution logs and audit records.
 
-INPUT TABLES:
-    bronze.province
-    bronze.city
-    bronze.city_fsa
-    bronze.store_master
+INPUT FILES:
+    bronze.raw_data/PROVINCE.csv
+    bronze.raw_data/CITY.csv
+    bronze.raw_data/FSA.csv
+    bronze.raw_data/STORE MASTER.csv
 
 OUTPUT TABLES:
     silver.province_clean
@@ -30,9 +31,12 @@ from utils.logger import get_logger
 from utils.audit import write_audit
 
 
-# Retrieve the catalog name passed from the Databricks workflow.
+# Retrieve workflow parameters.
 dbutils.widgets.text("catalog", "")
+dbutils.widgets.text("bronze_volume_path", "")
+
 catalog = dbutils.widgets.get("catalog")
+bronze_volume_path = dbutils.widgets.get("bronze_volume_path")
 
 logger = get_logger("geography", "silver", "reference_data_cleaning")
 
@@ -41,11 +45,21 @@ logger = get_logger("geography", "silver", "reference_data_cleaning")
 # CLEAN SOURCE DATA
 # ---------------------------------------------------------
 
-def clean_source(name, numeric_columns, fsa_column=None):
-    """Clean a Bronze source table and save it as a Silver Delta table."""
+def clean_source(name, file_name, numeric_columns, fsa_column=None):
+    """Clean a Bronze CSV file and save it as a Silver Delta table."""
 
-    # Read the source data from the Bronze external CSV table.
-    df = spark.table(f"{catalog}.bronze.{name}")
+    # Prepare the physically ingested Bronze CSV path.
+    bronze_file_path = (
+        f"{bronze_volume_path.rstrip('/')}/{file_name}"
+    )
+
+    # Read the original CSV from the Bronze Unity Catalog Volume.
+    df = (
+        spark.read
+        .option("header", "true")
+        .option("inferSchema", "false")
+        .csv(bronze_file_path)
+    )
 
     # 1. Remove leading and trailing spaces from column names.
     # Example: " province_id " becomes "province_id".
@@ -85,27 +99,49 @@ def clean_source(name, numeric_columns, fsa_column=None):
 
 
 # ---------------------------------------------------------
-# EXECUTE CLEANING FOR ALL FOUR SOURCE TABLES
+# EXECUTE CLEANING FOR ALL FOUR SOURCE FILES
 # ---------------------------------------------------------
 
 try:
     logger.info("Reference data cleaning started")
 
+    # Validate required workflow parameters.
+    if not catalog or not bronze_volume_path:
+        raise ValueError("Catalog and Bronze Volume path are required")
+
     # Province:
     # Convert population_count to DOUBLE.
-    clean_source("province", ["population_count"])
+    clean_source(
+        "province",
+        "PROVINCE.csv",
+        ["population_count"]
+    )
 
     # City:
     # Convert occupied_dwellings to DOUBLE.
-    clean_source("city", ["occupied_dwellings"])
+    clean_source(
+        "city",
+        "CITY.csv",
+        ["occupied_dwellings"]
+    )
 
     # City-FSA:
     # Convert occupied_dwellings to DOUBLE and fsa_code to uppercase.
-    clean_source("city_fsa", ["occupied_dwellings"], "fsa_code")
+    clean_source(
+        "city_fsa",
+        "FSA.csv",
+        ["occupied_dwellings"],
+        "fsa_code"
+    )
 
     # Store Master:
     # Convert store_size to DOUBLE and fsa to uppercase.
-    clean_source("store_master", ["store_size"], "fsa")
+    clean_source(
+        "store_master",
+        "STORE MASTER.csv",
+        ["store_size"],
+        "fsa"
+    )
 
 
     # -----------------------------------------------------
