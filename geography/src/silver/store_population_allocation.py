@@ -10,20 +10,20 @@ FORMULA:
 
 INPUT TABLES:
     silver.store_master_clean
-    silver.fsa_population
+    silver.city_fsa_clean
+    silver.city_clean
     silver.province_clean
+    silver.fsa_population
 
 OUTPUT TABLE:
     silver.store_population_allocation
 
 VALIDATIONS:
-    1. Store FSA Population Mapping:
-       Ensure every store has a corresponding FSA population.
-       Prevent stores from being silently removed during joins.
-
-    2. Total Store Size:
-       Ensure the total store size within each province-FSA
-       is positive and not NULL to prevent invalid calculations.
+    1. Ensure every store has a valid geographical mapping.
+    2. Ensure geographical mappings do not duplicate stores.
+    3. Ensure every store has a corresponding FSA population.
+    4. Ensure total store size within each province-FSA
+       is positive and not NULL.
 """
 
 from utils.logger import get_logger
@@ -34,90 +34,159 @@ from utils.audit import write_audit
 dbutils.widgets.text("catalog", "")
 catalog = dbutils.widgets.get("catalog")
 
-logger = get_logger("geography", "silver", "store_population_allocation")
+logger = get_logger(
+    "geography",
+    "silver",
+    "store_population_allocation"
+)
 
 
 try:
     logger.info("Store population allocation started")
 
     # -----------------------------------------------------
-    # VALIDATION 1: STORE FSA POPULATION MAPPING
+    # DERIVE STORE GEOGRAPHICAL INFORMATION
     # -----------------------------------------------------
 
-    # Match Store Master province with province_name to obtain province_id.
-    # Match province_id and FSA code to retrieve the FSA population.
+    # Store Master contains only store_id, fsa and store_size.
     #
-    # LEFT JOIN retains unmatched stores, allowing us to identify
-    # stores with missing province mappings or FSA population.
+    # Retrieve city and province information through
+    # the existing geographical reference tables.
+
+    store_geography = spark.sql(f"""
+        SELECT DISTINCT
+            s.store_id,
+            c.city_id,
+            c.city_name,
+            c.province_id,
+            p.province_name,
+            UPPER(TRIM(s.fsa)) AS fsa,
+            s.store_size
+        FROM {catalog}.silver.store_master_clean s
+
+        LEFT JOIN {catalog}.silver.city_fsa_clean f
+            ON UPPER(TRIM(s.fsa)) =
+               UPPER(TRIM(f.fsa_code))
+
+        LEFT JOIN {catalog}.silver.city_clean c
+            ON f.city_id = c.city_id
+
+        LEFT JOIN {catalog}.silver.province_clean p
+            ON c.province_id = p.province_id
+    """)
+
+    store_geography.createOrReplaceTempView(
+        "geo_store_mapping"
+    )
+
+
+    # -----------------------------------------------------
+    # VALIDATION 1: STORE GEOGRAPHICAL MAPPING
+    # -----------------------------------------------------
+
+    # Ensure every store has valid city and province
+    # information derived from its FSA.
+
+    if spark.sql("""
+        SELECT store_id, fsa
+        FROM geo_store_mapping
+        WHERE city_id IS NULL
+            OR city_name IS NULL
+            OR province_id IS NULL
+            OR province_name IS NULL
+    """).take(1):
+        raise ValueError(
+            "Stores without valid geographical mapping"
+        )
+
+
+    # -----------------------------------------------------
+    # VALIDATION 2: DUPLICATE STORE MAPPING
+    # -----------------------------------------------------
+
+    # An FSA may be associated with multiple cities.
     #
-    # This prevents stores from being silently excluded during
-    # the INNER JOIN used for population allocation.
+    # Prevent ambiguous geographical mappings from
+    # creating duplicate store records.
+
+    if spark.sql("""
+        SELECT store_id
+        FROM geo_store_mapping
+        GROUP BY store_id
+        HAVING COUNT(*) > 1
+    """).take(1):
+        raise ValueError(
+            "Stores have multiple geographical mappings"
+        )
+
+
+    # -----------------------------------------------------
+    # VALIDATION 3: STORE FSA POPULATION MAPPING
+    # -----------------------------------------------------
+
+    # Ensure every store has a corresponding FSA population
+    # within its mapped province.
 
     if spark.sql(f"""
-        SELECT s.store_id, s.province, s.fsa
-        FROM {catalog}.silver.store_master_clean s
-        LEFT JOIN {catalog}.silver.province_clean p
-            ON LOWER(TRIM(s.province)) = LOWER(TRIM(p.province_name))
+        SELECT s.store_id, s.province_id, s.fsa
+        FROM geo_store_mapping s
+
         LEFT JOIN {catalog}.silver.fsa_population f
-            ON p.province_id = f.province_id
-            AND UPPER(s.fsa) = UPPER(f.fsa_code)
+            ON s.province_id = f.province_id
+            AND s.fsa = UPPER(TRIM(f.fsa_code))
+
         WHERE f.fsa_population IS NULL
     """).take(1):
-        raise ValueError("Stores without matching FSA population")
+        raise ValueError(
+            "Stores without matching FSA population"
+        )
 
 
     # -----------------------------------------------------
-    # VALIDATION 2: TOTAL STORE SIZE
+    # VALIDATION 4: TOTAL STORE SIZE
     # -----------------------------------------------------
 
-    # Calculate the combined store size within each province-FSA.
-    #
-    # The total store size is the denominator in the population
-    # allocation formula. Reject zero, negative or NULL totals
-    # to prevent invalid population calculations.
+    # Ensure the total store size within each province-FSA
+    # is positive and not NULL.
 
-    if spark.sql(f"""
-        SELECT p.province_id, s.fsa
-        FROM {catalog}.silver.store_master_clean s
-        INNER JOIN {catalog}.silver.province_clean p
-            ON LOWER(TRIM(s.province)) = LOWER(TRIM(p.province_name))
-        GROUP BY p.province_id, s.fsa
-        HAVING SUM(s.store_size) <= 0
-            OR SUM(s.store_size) IS NULL
+    if spark.sql("""
+        SELECT province_id, fsa
+        FROM geo_store_mapping
+
+        GROUP BY province_id, fsa
+
+        HAVING SUM(store_size) <= 0
+            OR SUM(store_size) IS NULL
     """).take(1):
-        raise ValueError("Province-FSA has invalid total store size")
+        raise ValueError(
+            "Province-FSA has invalid total store size"
+        )
 
 
     # -----------------------------------------------------
     # STORE POPULATION ALLOCATION
     # -----------------------------------------------------
 
-    # Match each store with its province_id.
+    # Calculate the total store size within each province-FSA.
     #
-    # Calculate the total store size within each province-FSA
-    # using SUM() OVER (PARTITION BY).
-    # This retains individual store records while calculating
-    # the combined store size.
-    #
-    # Join with FSA population using province_id and FSA code.
-    # Allocate population based on each store's proportion
-    # of the total store size within its province-FSA.
+    # Allocate FSA population to individual stores based
+    # on their proportion of the total store size.
 
     result = spark.sql(f"""
         WITH store_data AS (
             SELECT
-                s.store_id,
-                s.city AS city_name,
-                p.province_id,
-                s.province AS province_name,
-                s.fsa,
-                s.store_size,
-                SUM(s.store_size) OVER (
-                    PARTITION BY p.province_id, s.fsa
+                store_id,
+                city_name,
+                province_id,
+                province_name,
+                fsa,
+                store_size,
+
+                SUM(store_size) OVER (
+                    PARTITION BY province_id, fsa
                 ) AS total_fsa_store_size
-            FROM {catalog}.silver.store_master_clean s
-            INNER JOIN {catalog}.silver.province_clean p
-                ON LOWER(TRIM(s.province)) = LOWER(TRIM(p.province_name))
+
+            FROM geo_store_mapping
         )
 
         SELECT
@@ -126,12 +195,16 @@ try:
             s.province_id,
             s.province_name,
             s.fsa,
+
             f.fsa_population * s.store_size
-                / s.total_fsa_store_size AS store_population
+                / s.total_fsa_store_size
+                AS store_population
+
         FROM store_data s
+
         INNER JOIN {catalog}.silver.fsa_population f
             ON s.province_id = f.province_id
-            AND UPPER(s.fsa) = UPPER(f.fsa_code)
+            AND s.fsa = UPPER(TRIM(f.fsa_code))
     """)
 
 
@@ -139,14 +212,16 @@ try:
     # SAVE SILVER DELTA TABLE
     # -----------------------------------------------------
 
-    # Replace the previous store population allocation with
-    # the latest calculated population whenever a source changes.
+    # Replace the previous store population allocation
+    # with the latest calculated population.
 
     (
         result.write.format("delta")
         .mode("overwrite")
         .option("overwriteSchema", "true")
-        .saveAsTable(f"{catalog}.silver.store_population_allocation")
+        .saveAsTable(
+            f"{catalog}.silver.store_population_allocation"
+        )
     )
 
 
@@ -154,12 +229,13 @@ try:
     # SUCCESS LOGGING AND AUDITING
     # -----------------------------------------------------
 
-    # Count the number of store population records generated.
     row_count = result.count()
 
-    logger.info("Store population calculated: %s rows", row_count)
+    logger.info(
+        "Store population calculated: %s rows",
+        row_count
+    )
 
-    # Record successful execution and processed row count.
     write_audit(
         spark,
         f"{catalog}.control.pipeline_audit",
@@ -175,5 +251,6 @@ except Exception:
 
     # Log the exception and propagate the error so that
     # Databricks marks the workflow task as failed.
+
     logger.exception("Store population allocation failed")
     raise
