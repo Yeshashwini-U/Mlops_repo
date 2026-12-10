@@ -30,7 +30,6 @@ from utils.logger import get_logger
 from utils.audit import write_audit
 
 
-# Retrieve the catalog name and ADLS output path from the workflow.
 # Retrieve workflow parameters.
 dbutils.widgets.text("catalog", "")
 dbutils.widgets.text("gold_adls_path", "")
@@ -167,14 +166,12 @@ try:
     # UPDATE GEOGRAPHY SOURCE HASHES
     # -----------------------------------------------------
 
-    # Retrieve the SHA-256 hashes calculated by the
-    # 00_check_geo_changes task at the beginning of the workflow.
-    source_hashes = dbutils.jobs.taskValues.get(
-        taskKey="00_check_geo_changes",
-        key="source_hashes",
-        default="",
-        debugValue=""
-    )
+    # Retrieve the SHA-256 hashes passed from the parent
+    # workflow through the Gold Run Job parameter.
+    #
+    # Task values cannot be accessed directly across
+    # separate parent and child job runs.
+    source_hashes = dbutils.widgets.get("source_hashes")
 
     if source_hashes:
 
