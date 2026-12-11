@@ -60,7 +60,9 @@ class ValueStandardizationTest(unittest.TestCase):
         self.assertEqual(rows["2024-05-05"].fiscal_year, 2025)
         self.assertEqual(rows["2024-05-05"].currency_code, "USD")
         self.assertEqual(rows["08-Jun-2023"].spend_date, date(2023, 6, 8))
-        self.assertEqual(rows["01/11/2024"].date_status, "ambiguous")
+        self.assertEqual(rows["01/11/2024"].date_status, "valid")
+        self.assertEqual(str(rows["01/11/2024"].spend_date), "2024-11-01")
+        self.assertEqual(rows["01/11/2024"].fiscal_year, 2025)
         self.assertEqual(rows["2025-05-04"].date_status, "out_of_fiscal_range")
         self.assertEqual(rows["not-a-date"].date_status, "invalid")
         self.assertEqual(rows[None].date_status, "missing")
@@ -135,18 +137,19 @@ class ValueStandardizationTest(unittest.TestCase):
 
     def test_fx_uses_fixed_rates_by_fiscal_year(self):
         source = self.spark.sql("""
-            SELECT id, fiscal_year, currency_code,
+            SELECT id, 'Meta' AS source_platform, spend_date, currency_code,
                    CAST(100 AS DECIMAL(18, 2)) AS spend_amount
             FROM VALUES
-                ('usd_2024', 2024, 'USD'),
-                ('usd_2025', 2025, 'USD'),
-                ('eur_2024', 2024, 'EUR'),
-                ('eur_2025', 2025, 'EUR'),
-                ('cad', 2025, 'CAD'),
-                ('unsupported', 2025, 'XXX')
-            AS rows(id, fiscal_year, currency_code)
+                ('usd_2024', '2024-05-04', 'USD'),
+                ('usd_2025', '2024-05-05', 'USD'),
+                ('eur_2024', '2024-05-04', 'EUR'),
+                ('eur_2025', '01/11/2024', 'EUR'),
+                ('cad', '2024-05-05', 'CAD'),
+                ('unsupported', '2024-05-05', 'XXX')
+            AS rows(id, spend_date, currency_code)
         """)
-        rows = {row.id: row for row in convert_spend_to_cad(source).collect()}
+        converted = convert_spend_to_cad(standardize_values(source))
+        rows = {row.id: row for row in converted.collect()}
 
         expected = {
             "usd_2024": "135.00",

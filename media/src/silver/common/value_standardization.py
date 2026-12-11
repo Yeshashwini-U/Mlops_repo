@@ -40,7 +40,7 @@ def standardize_dates(
     formats_by_platform: dict,
     fiscal_years: list,
 ) -> DataFrame:
-    """Keep the input date, flag parse issues, and assign a fiscal year."""
+    """Prefer day-first for ambiguous slash dates and assign fiscal years."""
     original = F.col("spend_date_raw")
     candidates = [
         F.when(
@@ -55,10 +55,17 @@ def standardize_dates(
         "_date_candidates",
         F.array_distinct(F.array_compact(F.array(*candidates))),
     )
+
     candidate_count = F.size("_date_candidates")
+    day_first_date = F.when(
+        original.rlike(r"^[0-9]{1,2}/[0-9]{1,2}/[0-9]{4}$"),
+        F.try_to_timestamp(original, F.lit("d/M/yyyy")).cast("date"),
+    )
+
     parsed = parsed.withColumn(
         "spend_date",
-        F.when(candidate_count == 1, F.get("_date_candidates", 0)),
+        F.when(candidate_count == 1, F.get("_date_candidates", 0))
+        .when(candidate_count > 1, day_first_date),
     )
 
     date = F.col("spend_date")
@@ -80,7 +87,7 @@ def standardize_dates(
         .withColumn(
             "date_status",
             F.when(original.isNull(), "missing")
-            .when(candidate_count > 1, "ambiguous")
+            .when((candidate_count > 1) & date.isNull(), "ambiguous")
             .when(date.isNull(), "invalid")
             .when(F.col("fiscal_year").isNull(), "out_of_fiscal_range")
             .otherwise("valid"),
@@ -159,11 +166,12 @@ def apply_spend_rules(
 
     return df
 
+
 def convert_spend_to_cad(
     df: DataFrame,
     config_path: str | Path = MEDIA_CONFIG,
 ) -> DataFrame:
-    """Convert foreign spend using fiscal-year rates from media.yml."""
+    """Convert foreign spend using the transaction's fiscal-year rate."""
     with Path(config_path).open(encoding="utf-8") as config_file:
         config = yaml.safe_load(config_file)
 
