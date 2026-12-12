@@ -1,4 +1,21 @@
-"""Read and validate the original Flyers Bronze CSV."""
+"""Read the original Flyers CSV for the Media Bronze task in Databricks.
+
+Purpose
+    Check that the raw Flyers file has the expected columns before Silver processing.
+
+Input
+    A headered Flyers CSV in a Unity Catalog volume. The Databricks job supplies
+    the file path and can override the default Windows-1252 encoding.
+
+Output
+    A PySpark DataFrame with the original column names and string columns.
+    The task logs the row count and can record the outcome in a Delta audit table.
+
+Operations
+    1. Read the existing CSV from the configured path.
+    2. Check that the column names and order match the Flyers format.
+    3. Count the rows, log the result, and write an audit entry if configured.
+"""
 
 import argparse
 
@@ -34,9 +51,11 @@ def read_flyers_csv(
     *,
     encoding: str = DEFAULT_ENCODING,
 ) -> DataFrame:
-    """Read Flyers CSV data with its original string columns."""
+    """Read the raw CSV and verify its header."""
+    # Read the source columns as strings for Silver processing.
     records = (
-        spark.read.option("header", True)
+        spark.read
+        .option("header", True)
         .option("inferSchema", False)
         .option("encoding", encoding)
         .option("escape", '"')
@@ -44,6 +63,7 @@ def read_flyers_csv(
         .csv(source_path)
     )
 
+    # Check both the names and order of the source columns.
     if tuple(records.columns) != FLYERS_COLUMNS:
         raise ValueError(
             f"Unexpected Flyers CSV header at {source_path}. "
@@ -53,43 +73,76 @@ def read_flyers_csv(
     return records
 
 
-def main() -> None:
-    """Run Flyers Bronze as a Python script task."""
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("source_path", help="Local CSV or Unity Catalog volume path.")
-    parser.add_argument("--encoding", default=DEFAULT_ENCODING)
-    parser.add_argument("--audit-table", help="Optional fully qualified audit table.")
-    args = parser.parse_args()
-
+def run_flyers_bronze(
+    spark: SparkSession,
+    source_path: str,
+    *,
+    encoding: str = DEFAULT_ENCODING,
+    audit_table: str | None = None,
+) -> DataFrame:
+    """Read the Flyers CSV, count its rows, and record the outcome."""
     logger = get_logger(PIPELINE, LAYER, TASK)
-    spark = SparkSession.builder.appName("Media Bronze - Flyers").getOrCreate()
+    logger.info("Starting Flyers Bronze ingestion")
 
     try:
-        logger.info("Starting Flyers Bronze ingestion")
-        records = read_flyers_csv(spark, args.source_path, encoding=args.encoding)
+        records = read_flyers_csv(spark, source_path, encoding=encoding)
         row_count = records.count()
-        message = f"Flyers Bronze CSV validated: {row_count:,} rows"
+        message = (
+            f"Flyers Bronze header matched expected columns. Row count: {row_count:,}"
+        )
         logger.info("%s", message)
-        records.printSchema()
 
-        if args.audit_table:
+        if audit_table:
             write_audit(
-                spark, args.audit_table, PIPELINE, LAYER, TASK,
+                spark, audit_table, PIPELINE, LAYER, TASK,
                 "SUCCESS", row_count, message,
             )
 
     except Exception as error:
         logger.exception("Flyers Bronze ingestion failed")
-        if args.audit_table:
+
+        if audit_table:
+            # Preserve the original task error if the failure audit also fails.
             try:
                 write_audit(
-                    spark, args.audit_table, PIPELINE, LAYER, TASK,
+                    spark, audit_table, PIPELINE, LAYER, TASK,
                     "FAILED", 0, str(error),
                 )
             except Exception:
                 logger.exception("Could not write the Flyers Bronze failure audit")
+
         raise
 
+    return records
+
+
+def main() -> None:
+    """Run Flyers Bronze with the parameters supplied by the Databricks job."""
+    parser = argparse.ArgumentParser(description="Read the Flyers Bronze CSV.")
+    parser.add_argument(
+        "source_path",
+        help="Path to the original Flyers CSV in the Unity Catalog volume.",
+    )
+    parser.add_argument(
+        "--encoding",
+        default=DEFAULT_ENCODING,
+        help="Source CSV character encoding.",
+    )
+    parser.add_argument(
+        "--audit-table",
+        help="Optional audit table name, such as catalog.control.pipeline_audit.",
+    )
+    args = parser.parse_args()
+
+    spark = SparkSession.builder.appName("Media Bronze - Flyers").getOrCreate()
+    try:
+        records = run_flyers_bronze(
+            spark,
+            args.source_path,
+            encoding=args.encoding,
+            audit_table=args.audit_table,
+        )
+        records.printSchema()
     finally:
         spark.stop()
 

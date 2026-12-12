@@ -1,4 +1,21 @@
-"""Read and validate the original Meta Bronze CSV."""
+"""Read the original Meta CSV for the Media Bronze task in Databricks.
+
+Purpose
+    Check that the raw Meta file has the expected columns before Silver processing.
+
+Input
+    A headered Meta CSV in a Unity Catalog volume. The Databricks job
+    supplies the file path and can override the default Windows-1252 encoding.
+
+Output
+    A PySpark DataFrame with the original column names and string values.
+    The task logs the row count and can record the outcome in a Delta audit table.
+
+Operations
+    1. Read the existing CSV from the configured path.
+    2. Check that its column names and order match the Meta format.
+    3. Count the rows, log the result, and write an audit entry if configured.
+"""
 
 import argparse
 
@@ -31,7 +48,8 @@ def read_meta_csv(
     *,
     encoding: str = DEFAULT_ENCODING,
 ) -> DataFrame:
-    """Read Meta's CSV from a local path or a Unity Catalog volume path."""
+    """Read the raw CSV and verify its header."""
+    # Read the source values as strings for Silver processing.
     records = (
         spark.read.option("header", True)
         .option("inferSchema", False)
@@ -41,6 +59,7 @@ def read_meta_csv(
         .csv(source_path)
     )
 
+    # Check both the names and order of the source columns.
     if tuple(records.columns) != META_COLUMNS:
         raise ValueError(
             f"Unexpected Meta CSV header at {source_path}. "
@@ -68,6 +87,7 @@ def run_meta_bronze(
         logger.exception("Meta Bronze ingestion failed")
 
         if audit_table:
+            # Preserve the original ingestion error if the audit write also fails.
             try:
                 write_audit(
                     spark, audit_table, PIPELINE, LAYER, TASK,
@@ -78,28 +98,24 @@ def run_meta_bronze(
 
         raise
 
-    message = f"Meta Bronze CSV validated: {row_count:,} rows"
+    message = f"Meta Bronze header matched expected columns. Row count: {row_count:,}"
     logger.info("%s", message)
 
     if audit_table:
-        try:
-            write_audit(
-                spark, audit_table, PIPELINE, LAYER, TASK,
-                "SUCCESS", row_count, message,
-            )
-        except Exception:
-            logger.exception("Could not write the Meta Bronze success audit")
-            raise
+        write_audit(
+            spark, audit_table, PIPELINE, LAYER, TASK,
+            "SUCCESS", row_count, message,
+        )
 
     return records
 
 
 def main() -> None:
-    """Run the Bronze task from the command line."""
-    parser = argparse.ArgumentParser(description=__doc__)
+    """Run Meta Bronze with the parameters supplied by the Databricks job."""
+    parser = argparse.ArgumentParser(description="Read the Meta Bronze CSV.")
     parser.add_argument(
         "source_path",
-        help="Path to a local Meta CSV or a Unity Catalog volume file.",
+        help="Path to the original Meta CSV in the Unity Catalog volume.",
     )
     parser.add_argument(
         "--encoding",

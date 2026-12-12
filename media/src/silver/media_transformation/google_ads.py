@@ -1,4 +1,24 @@
-"""Clean Google Ads records and write Silver and quarantine Delta tables."""
+"""Clean Google Ads records and write the Silver and quarantine Delta tables.
+
+Purpose
+    Prepare Google Ads media spend for downstream processing and retain
+    records that require review.
+
+Input
+    The raw Google Ads CSV in a Unity Catalog volume, the campaign master
+    table, and the province-banner reference table.
+
+Output
+    A Silver Delta table with valid Google Ads records and a quarantine
+    Delta table with rejected records and their reasons.
+
+Operations
+    1. Remove exact copies, clean text, and standardize column names.
+    2. Standardize dates and spend, validate reference values, and convert to CAD.
+    3. Separate invalid rows and resolve repeated source record IDs.
+    4. Overwrite both target tables, log their row counts, and audit the run
+       when an audit table is configured.
+"""
 
 import argparse
 
@@ -41,33 +61,39 @@ def clean_google_ads(
     campaign_master: DataFrame,
     province_banner: DataFrame,
 ) -> tuple[DataFrame, DataFrame]:
-    """Return clean Silver rows and quarantined Google Ads rows."""
+    """Return valid Silver records and Google Ads records needing review."""
     amount_columns = ["spend_amount"]
 
-    deduplicated = remove_exact_duplicates(df)
-    cleaned = clean_common_fields(deduplicated)
+    # Remove exact source copies before cleaning changes the text values.
+    cleaned = remove_exact_duplicates(df)
+    cleaned = clean_common_fields(cleaned)
     standardized = standardize_columns(cleaned, PLATFORM)
 
+    # Parse dates and check campaign, province, and banner values.
     checked = standardize_values(standardized)
     checked = standardize_campaigns(checked, campaign_master)
     checked = standardize_campaign_names(checked, campaign_master)
     checked = standardize_province_banner(checked, province_banner)
     checked = validate_province_banner_pair(checked, province_banner)
+
+    # Parse spend, apply defaults, and convert eligible amounts to CAD.
     checked = standardize_amounts(checked, PLATFORM)
     checked = apply_spend_rules(checked, amount_columns)
     checked = convert_spend_to_cad(checked)
 
     silver, quarantine = split_quarantine(checked, standardized.columns)
+
+    # Resolve repeated IDs among valid rows and send conflicts to quarantine.
     silver, duplicate_conflicts = consolidate_duplicate_record_ids(
         silver, amount_columns
     )
-
     duplicate_conflicts = duplicate_conflicts.withColumn(
         "quarantine_reasons",
         F.array(F.lit("duplicate_record_id_review")),
     )
     quarantine = quarantine.unionByName(
-        duplicate_conflicts, allowMissingColumns=True
+        duplicate_conflicts,
+        allowMissingColumns=True,
     )
 
     validate_record_id_uniqueness(silver)
@@ -75,14 +101,37 @@ def clean_google_ads(
 
 
 def main() -> None:
-    """Run Google Ads Silver as a Python script task."""
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--source-path", required=True)
-    parser.add_argument("--campaign-table", required=True)
-    parser.add_argument("--province-banner-table", required=True)
-    parser.add_argument("--silver-table", required=True)
-    parser.add_argument("--quarantine-table", required=True)
-    parser.add_argument("--audit-table")
+    """Run Google Ads Silver with the parameters supplied by the Databricks job."""
+    parser = argparse.ArgumentParser(description="Run the Google Ads Silver task.")
+    parser.add_argument(
+        "--source-path",
+        required=True,
+        help="Path to the original Google Ads CSV in the Unity Catalog volume.",
+    )
+    parser.add_argument(
+        "--campaign-table",
+        required=True,
+        help="Fully qualified campaign master table name.",
+    )
+    parser.add_argument(
+        "--province-banner-table",
+        required=True,
+        help="Fully qualified province-banner reference table name.",
+    )
+    parser.add_argument(
+        "--silver-table",
+        required=True,
+        help="Fully qualified target table for valid Google Ads records.",
+    )
+    parser.add_argument(
+        "--quarantine-table",
+        required=True,
+        help="Fully qualified target table for Google Ads records needing review.",
+    )
+    parser.add_argument(
+        "--audit-table",
+        help="Optional fully qualified audit table name.",
+    )
     args = parser.parse_args()
 
     logger = get_logger(PIPELINE, LAYER, TASK)
@@ -95,13 +144,16 @@ def main() -> None:
         raw = read_google_ads_csv(spark, args.source_path)
         campaign_master = spark.table(args.campaign_table)
         province_banner = spark.table(args.province_banner_table)
+
         silver, quarantine = clean_google_ads(raw, campaign_master, province_banner)
 
+        # Refresh both output tables for this run.
         silver.write.format("delta").mode("overwrite").saveAsTable(args.silver_table)
         quarantine.write.format("delta").mode("overwrite").saveAsTable(
             args.quarantine_table
         )
 
+        # Count the saved rows for logging and auditing.
         silver_count = spark.table(args.silver_table).count()
         quarantine_count = spark.table(args.quarantine_table).count()
         message = f"Silver rows={silver_count:,}, quarantine rows={quarantine_count:,}"
@@ -115,7 +167,9 @@ def main() -> None:
 
     except Exception as error:
         logger.exception("Google Ads Silver task failed")
+
         if args.audit_table:
+            # Preserve the original task error if the failure audit also fails.
             try:
                 write_audit(
                     spark, args.audit_table, PIPELINE, LAYER, TASK,
@@ -123,8 +177,8 @@ def main() -> None:
                 )
             except Exception:
                 logger.exception("Could not write the Google Ads Silver failure audit")
-        raise
 
+        raise
     finally:
         spark.stop()
 

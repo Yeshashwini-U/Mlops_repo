@@ -1,4 +1,22 @@
-"""Standardize media columns and match campaign and geography values."""
+"""Standardize media columns and match campaign and geography values.
+
+Purpose
+    Apply the shared Silver column names and resolve media values against
+    the campaign master and province-banner references.
+
+Input
+    A PySpark DataFrame, the rules in config/media.yml, and the reference
+    DataFrames required by each lookup.
+
+Output
+    A DataFrame with standardized column names or matched reference values,
+    depending on the function called.
+
+Operations
+    1. Rename media columns, add the source platform, and check required fields.
+    2. Match campaign IDs and names against the campaign master.
+    3. Resolve province and banner names and validate allowed pairs.
+"""
 
 from collections import Counter
 from pathlib import Path
@@ -17,29 +35,32 @@ def standardize_columns(
     config_path: str | Path = MEDIA_CONFIG,
 ) -> DataFrame:
     """Rename columns, add the source platform, and check required fields."""
-    with Path(config_path).open(encoding="utf-8") as config_file:
-        config = yaml.safe_load(config_file)["column_standardization"]
+    rules = _load_rules(config_path, "column_standardization")
+    platform_rules = rules["platforms"].get(platform)
 
-    platform_config = config["platforms"].get(platform)
-    if platform_config is None:
+    if platform_rules is None:
         raise ValueError(f"Unsupported media platform: {platform}")
 
-    mapping = config["common_rename"] | platform_config["rename"]
-    output_names = [mapping.get(name, name) for name in df.columns]
-    duplicates = sorted(
+    # Platform-specific rename rules take precedence over shared rules.
+    rename_rules = rules["common_rename"] | platform_rules["rename"]
+    output_names = [rename_rules.get(name, name) for name in df.columns]
+
+    duplicate_names = sorted(
         name for name, count in Counter(output_names).items() if count > 1
     )
-    if duplicates:
-        raise ValueError(f"Duplicate columns after renaming {platform}: {duplicates}")
+    if duplicate_names:
+        raise ValueError(
+            f"Duplicate columns after renaming {platform}: {duplicate_names}"
+        )
 
     standardized = df.toDF(*output_names).withColumn(
         "source_platform", F.lit(platform)
     )
 
-    required = set(config["common_required"]) | set(platform_config["required"])
-    missing = sorted(required - set(standardized.columns))
-    if missing:
-        raise ValueError(f"{platform} is missing required columns: {missing}")
+    required_columns = set(rules["common_required"]) | set(platform_rules["required"])
+    missing_columns = sorted(required_columns - set(standardized.columns))
+    if missing_columns:
+        raise ValueError(f"{platform} is missing required columns: {missing_columns}")
 
     return standardized
 
@@ -49,39 +70,38 @@ def standardize_campaigns(
     campaign_master: DataFrame,
     config_path: str | Path = MEDIA_CONFIG,
 ) -> DataFrame:
-    """Keep exact campaign matches and apply confirmed formatting fixes."""
-    with Path(config_path).open(encoding="utf-8") as config_file:
-        rule = yaml.safe_load(config_file)["value_standardization"]["campaign_lookup"]
+    """Keep exact campaign ID matches and use corrections confirmed by the master."""
+    rule = _load_rules(config_path, "value_standardization")["campaign_lookup"]
 
-    keys = (
+    master_ids = (
         campaign_master.select(F.trim(F.col(rule["master_key"])).alias("_master_id"))
         .filter(F.col("_master_id").isNotNull() & (F.col("_master_id") != ""))
         .distinct()
     )
-    exact = keys.select(F.col("_master_id").alias("_exact_id"))
-    candidates = keys.select(F.col("_master_id").alias("_confirmed_id"))
+    exact_ids = master_ids.select(F.col("_master_id").alias("_exact_id"))
+    confirmed_ids = master_ids.select(F.col("_master_id").alias("_confirmed_id"))
 
-    original = F.col("campaign_id_raw")
-    checked = df.withColumnRenamed("campaign_id", "campaign_id_raw")
-    checked = checked.join(exact, original == F.col("_exact_id"), "left")
+    raw_id = F.col("campaign_id_raw")
+    exact_id = F.col("_exact_id")
+    confirmed_id = F.col("_confirmed_id")
 
-    candidate = F.when(
-        F.col("_exact_id").isNull() & original.rlike(rule["source_pattern"]),
-        F.regexp_replace(original, rule["replace_pattern"], rule["replacement"]),
+    checked = df.withColumnRenamed("campaign_id", "campaign_id_raw").join(
+        exact_ids, raw_id == exact_id, "left"
     )
-    checked = checked.join(
-        candidates, candidate == F.col("_confirmed_id"), "left"
+
+    # Try the configured correction only when the original ID has no exact match.
+    corrected_id = F.when(
+        exact_id.isNull() & raw_id.rlike(rule["source_pattern"]),
+        F.regexp_replace(raw_id, rule["replace_pattern"], rule["replacement"]),
     )
+    checked = checked.join(confirmed_ids, corrected_id == confirmed_id, "left")
 
     return (
-        checked.withColumn(
-            "campaign_id",
-            F.coalesce(F.col("_exact_id"), F.col("_confirmed_id"), original),
-        )
+        checked.withColumn("campaign_id", F.coalesce(exact_id, confirmed_id, raw_id))
         .withColumn(
             "campaign_id_status",
-            F.when(F.col("_exact_id").isNotNull(), "exact")
-            .when(F.col("_confirmed_id").isNotNull(), "standardized")
+            F.when(exact_id.isNotNull(), "exact")
+            .when(confirmed_id.isNotNull(), "standardized")
             .otherwise("unmatched"),
         )
         .drop("_exact_id", "_confirmed_id")
@@ -93,9 +113,8 @@ def standardize_campaign_names(
     campaign_master: DataFrame,
     config_path: str | Path = MEDIA_CONFIG,
 ) -> DataFrame:
-    """Use the official name for each confirmed campaign ID."""
-    with Path(config_path).open(encoding="utf-8") as config_file:
-        rule = yaml.safe_load(config_file)["value_standardization"]["campaign_lookup"]
+    """Use the official campaign name when the standardized ID matches."""
+    rule = _load_rules(config_path, "value_standardization")["campaign_lookup"]
 
     names = campaign_master.select(
         F.trim(F.col(rule["master_key"])).alias("campaign_id"),
@@ -120,8 +139,7 @@ def standardize_province_banner(
     config_path: str | Path = MEDIA_CONFIG,
 ) -> DataFrame:
     """Resolve province codes and aliases to official province and banner names."""
-    with Path(config_path).open(encoding="utf-8") as config_file:
-        rules = yaml.safe_load(config_file)["value_standardization"]
+    rules = _load_rules(config_path, "value_standardization")
 
     reference = province_banner.select(
         F.trim("Province").alias("official_province"),
@@ -134,20 +152,25 @@ def standardize_province_banner(
         "official_province",
     )
     province_codes = reference.select("province_key", "official_province")
-    province_lookup = province_names.unionByName(province_codes)
-    banner_lookup = reference.select(
+    banner_names = reference.select(
         F.lower("official_banner").alias("banner_key"),
         "official_banner",
     )
 
-    # A key must resolve to one official name for the join to preserve row counts.
-    province_lookup = _unique_name_lookup(province_lookup, "province_key", "official_province")
-    banner_lookup = _unique_name_lookup(banner_lookup, "banner_key", "official_banner")
+    # A lookup key must resolve to one official name to avoid multiplying rows.
+    province_lookup = _unique_name_lookup(
+        province_names.unionByName(province_codes),
+        "province_key",
+        "official_province",
+    )
+    banner_lookup = _unique_name_lookup(banner_names, "banner_key", "official_banner")
 
     checked = (
         df.withColumnRenamed("province", "province_raw")
         .withColumnRenamed("banner", "banner_raw")
-        .withColumn("province_key", _alias_key("province_raw", rules["province_aliases"]))
+        .withColumn(
+            "province_key", _alias_key("province_raw", rules["province_aliases"])
+        )
         .withColumn("banner_key", _alias_key("banner_raw", rules["banner_aliases"]))
         .join(province_lookup, "province_key", "left")
         .join(banner_lookup, "banner_key", "left")
@@ -166,7 +189,7 @@ def validate_province_banner_pair(
     df: DataFrame,
     province_banner: DataFrame,
 ) -> DataFrame:
-    """Check standardized province and banner names against allowed pairs."""
+    """Flag whether each standardized province and banner pair is allowed."""
     keys = ["_province_key", "_banner_key"]
 
     allowed_pairs = (
@@ -188,24 +211,38 @@ def validate_province_banner_pair(
     )
 
 
+def _load_rules(config_path: str | Path, section: str) -> dict:
+    """Load one section of the media configuration."""
+    with Path(config_path).open(encoding="utf-8") as config_file:
+        return yaml.safe_load(config_file)[section]
+
+
 def _alias_key(column_name: str, aliases: dict[str, str]) -> Column:
+    """Normalize a lookup key and use its configured alias when available."""
     key = F.lower(F.trim(F.col(column_name)))
     if not aliases:
         return key
 
     lookup = F.create_map(
-        *(F.lit(value) for item in aliases.items() for value in item)
+        *(F.lit(value) for pair in aliases.items() for value in pair)
     )
     return F.coalesce(F.lower(F.element_at(lookup, key)), key)
 
 
 def _unique_name_lookup(df: DataFrame, key: str, name: str) -> DataFrame:
+    """Remove empty and duplicate pairs and reject keys with conflicting names."""
+    key_column = F.col(key)
+    name_column = F.col(name)
+
     lookup = df.filter(
-        F.col(key).isNotNull() & (F.col(key) != "")
-        & F.col(name).isNotNull() & (F.col(name) != "")
+        key_column.isNotNull()
+        & (key_column != "")
+        & name_column.isNotNull()
+        & (name_column != "")
     ).distinct()
 
-    if lookup.groupBy(key).count().filter(F.col("count") > 1).take(1):
+    conflicts = lookup.groupBy(key).count().filter(F.col("count") > 1)
+    if conflicts.take(1):
         raise ValueError(f"Reference contains conflicting names for {key}")
 
     return lookup

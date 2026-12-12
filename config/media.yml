@@ -1,8 +1,20 @@
+# PURPOSE
+#   Define shared Media Silver rules and the fiscal calendar for weekly Gold spend.
+#
+# INPUT
+#   Raw headers and values from Meta, Pinterest, Google Ads, Flyers, TV, and Radio.
+#   Campaign master and province-banner reference data for Silver lookups.
+#
+# USED BY
+#   Silver column and value standardization, and Gold weekly aggregation.
+
+# Silver column names and required fields.
 column_standardization:
   common_rename:
     province_name: province
     retail_banner: banner
 
+  # Required after renaming and adding source_platform.
   common_required:
     - source_record_id
     - campaign_id
@@ -13,12 +25,14 @@ column_standardization:
     - currency_code
     - source_platform
 
+  # Platform-specific renames and additional required fields.
   platforms:
     Meta:
       rename:
         meta_record_id_PK_SK: source_record_id
         amount_spent: spend_amount
-      required: [spend_amount]
+      required:
+        - spend_amount
 
     Pinterest:
       rename:
@@ -26,7 +40,8 @@ column_standardization:
         pin_campaign_id: campaign_id
         pin_campaign_name: campaign_name
         pinterest_spend: spend_amount
-      required: [spend_amount]
+      required:
+        - spend_amount
 
     Google Ads:
       rename:
@@ -34,7 +49,8 @@ column_standardization:
         campaign_id_NK: campaign_id
         report_date: spend_date
         amount_spent: spend_amount
-      required: [spend_amount]
+      required:
+        - spend_amount
 
     Flyers:
       rename:
@@ -71,13 +87,16 @@ column_standardization:
         - gross_media_cost
         - net_media_cost
 
+# Silver parsing, reference matching, and spend rules.
 value_standardization:
+  # Match uppercase currency labels before applying defaults and conversion rates.
   currency_aliases:
     CAD: CAD
     CAD$: CAD
     USD: USD
     US$: USD
 
+  # The shared parser prefers day-first when a slash date has multiple valid parses.
   date_formats:
     Meta: &shared_date_formats
       - "yyyy-MM-dd"
@@ -88,13 +107,13 @@ value_standardization:
       - "M/d/yyyy"
       - "d/M/yyyy"
 
-
     Pinterest: *shared_date_formats
     Google Ads: *shared_date_formats
     Flyers: *shared_date_formats
     TV: *shared_date_formats
     Radio: *shared_date_formats
 
+  # Try the rewrite after an exact match fails and keep it only if the master confirms it.
   campaign_lookup:
     master_key: campaign_id
     master_name: campaign_name
@@ -102,6 +121,7 @@ value_standardization:
     replace_pattern: '^CMP-'
     replacement: 'CMP'
 
+  # Normalize known province variants before checking the reference.
   province_aliases:
     alb: Alberta
     alta: Alberta
@@ -120,6 +140,7 @@ value_standardization:
     québec: Quebec
     sask: Saskatchewan
 
+  # Normalize known banner variants before checking allowed province-banner pairs.
   banner_aliases:
     farmboy: Farm Boy
     food land: Foodland
@@ -140,6 +161,8 @@ value_standardization:
     thriftyfood: Thrifty Foods
     thriftyfoods: Thrifty Foods
 
+  # Reuse the same amount format for spend and component costs.
+  # Single quotes preserve the backslashes in regular expressions.
   amount_formats:
     Meta:
       spend_amount: &shared_amount_format
@@ -165,21 +188,28 @@ value_standardization:
       gross_media_cost: *shared_amount_format
       net_media_cost: *shared_amount_format
 
+  # Apply these defaults where the platform's cleaning rules allow them.
   spend_defaults:
     missing_amount: "0.00"
     missing_currency: CAD
 
+  # Rates are CAD per unit of source currency for the transaction's fiscal year.
   fx_conversion:
     target_currency: CAD
-    convertible_currencies: [USD, EUR]
+    convertible_currencies:
+      - USD
+      - EUR
+
     fixed_rates:
       2024:
         USD: "1.35"
         EUR: "1.46"
+
       2025:
         USD: "1.39"
         EUR: "1.49"
 
+# Inclusive fiscal year boundaries for Silver date validation and weekly Gold.
 fiscal_calendar:
   years:
     - fiscal_year: 2024

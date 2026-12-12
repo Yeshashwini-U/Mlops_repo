@@ -1,4 +1,18 @@
-"""Verify reusable source-copy and record-ID handling."""
+"""Verify exact-copy and repeated-record-ID handling in Media Silver.
+
+Purpose
+    Check that duplicate records are removed, consolidated, or retained
+    for review according to the shared duplicate rules.
+
+Input
+    Small in-memory DataFrames created in a local Spark session.
+
+Checks
+    1. Count exact copies and retain one copy of each distinct row.
+    2. Detect repeated IDs within each platform.
+    3. Consolidate compatible rows and retain conflicts for review.
+    4. Preserve decimal column types and consolidate multiple cost columns.
+"""
 
 import unittest
 from decimal import Decimal
@@ -16,66 +30,99 @@ from media.src.silver.common.duplicate_handling import (
 
 class DuplicateHandlingTest(unittest.TestCase):
     @classmethod
-    def setUpClass(cls):
-        cls.spark = SparkSession.builder.master("local[1]").appName("Duplicate tests").getOrCreate()
+    def setUpClass(cls) -> None:
+        """Share one Spark session across the duplicate handling tests."""
+        cls.spark = (
+            SparkSession.builder.master("local[1]")
+            .appName("Media duplicate handling tests")
+            .getOrCreate()
+        )
+        cls.addClassCleanup(cls.spark.stop)
 
-    @classmethod
-    def tearDownClass(cls):
-        cls.spark.stop()
+    def test_exact_copies_are_counted_and_removed(self) -> None:
+        """Check that only the exact copy is removed."""
+        source = self.spark.createDataFrame(
+            [("1", "10.00"), ("1", "10.00"), ("1", "20.00")],
+            "source_record_id string, spend_amount string",
+        )
 
-    def test_exact_copies_are_counted_and_removed(self):
-        source = self.spark.sql("""
-            SELECT * FROM VALUES ('1', '10.00'), ('1', '10.00'), ('1', '20.00')
-            AS rows(source_record_id, spend_amount)
-        """)
-        self.assertEqual(identify_exact_duplicates(source).first().copy_count, 2)
-        self.assertEqual(remove_exact_duplicates(source).count(), 2)
+        duplicates = identify_exact_duplicates(source)
+        retained = remove_exact_duplicates(source)
 
-    def test_merges_distinct_amounts_and_keeps_conflicts_for_review(self):
-        source = self.spark.sql("""
-            SELECT source_platform, source_record_id, province,
-                   CAST(amount AS DECIMAL(18, 2)) AS spend_amount
-            FROM VALUES
-              ('Meta', 'A', 'Ontario', 100),
-              ('Meta', 'A', 'Ontario', 50),
-              ('Meta', 'B', 'Ontario', 100),
-              ('Meta', 'B', 'Quebec', 50),
-              ('TV', 'A', 'Ontario', 20),
-              ('Meta', 'C', 'Ontario', 12),
-              ('Meta', 'C', 'Ontario', 12)
-            AS rows(source_platform, source_record_id, province, amount)
-        """)
+        self.assertCountEqual(
+            [tuple(row) for row in duplicates.collect()],
+            [("1", "10.00", 2)],
+        )
+        self.assertCountEqual(
+            [tuple(row) for row in retained.collect()],
+            [("1", "10.00"), ("1", "20.00")],
+        )
+
+    def test_merges_distinct_amounts_and_keeps_conflicts_for_review(self) -> None:
+        """Check consolidation, platform isolation, and unresolved duplicates."""
+        source = self.spark.createDataFrame(
+            [
+                ("Meta", "A", "Ontario", Decimal("100.00")),
+                ("Meta", "A", "Ontario", Decimal("50.00")),
+                ("Meta", "B", "Ontario", Decimal("100.00")),
+                ("Meta", "B", "Quebec", Decimal("50.00")),
+                ("TV", "A", "Ontario", Decimal("20.00")),
+                ("Meta", "C", "Ontario", Decimal("12.00")),
+                ("Meta", "C", "Ontario", Decimal("12.00")),
+            ],
+            "source_platform string, source_record_id string, province string, "
+            "spend_amount decimal(18, 2)",
+        )
+
         repeated = identify_duplicate_record_ids(source)
         self.assertCountEqual(
-            [(r.source_platform, r.source_record_id) for r in repeated.collect()],
-            [("Meta", "A"), ("Meta", "B"), ("Meta", "C")],
+            [tuple(row) for row in repeated.collect()],
+            [("Meta", "A", 2), ("Meta", "B", 2), ("Meta", "C", 2)],
         )
+
         with self.assertRaisesRegex(ValueError, "repeated"):
             validate_record_id_uniqueness(source)
 
         accepted, review = consolidate_duplicate_record_ids(source, ["spend_amount"])
+
         self.assertEqual(accepted.dtypes, source.dtypes)
         self.assertCountEqual(
-            [(r.source_platform, r.source_record_id, r.spend_amount) for r in accepted.collect()],
-            [("Meta", "A", Decimal("150.00")), ("TV", "A", Decimal("20.00"))],
+            [tuple(row) for row in accepted.collect()],
+            [
+                ("Meta", "A", "Ontario", Decimal("150.00")),
+                ("TV", "A", "Ontario", Decimal("20.00")),
+            ],
         )
         self.assertCountEqual(
-            [r.source_record_id for r in review.collect()], ["B", "B", "C", "C"]
+            [tuple(row) for row in review.collect()],
+            [
+                ("Meta", "B", "Ontario", Decimal("100.00")),
+                ("Meta", "B", "Quebec", Decimal("50.00")),
+                ("Meta", "C", "Ontario", Decimal("12.00")),
+                ("Meta", "C", "Ontario", Decimal("12.00")),
+            ],
         )
         validate_record_id_uniqueness(accepted)
 
-    def test_consolidates_two_cost_columns(self):
-        source = self.spark.sql("""
-            SELECT source_platform, source_record_id, province,
-                   CAST(gross AS DECIMAL(18, 2)) AS gross_media_cost,
-                   CAST(net AS DECIMAL(18, 2)) AS net_media_cost
-            FROM VALUES ('TV', 'B', 'Quebec', 100, 90), ('TV', 'B', 'Quebec', 50, 40)
-            AS rows(source_platform, source_record_id, province, gross, net)
-        """)
-        accepted, review = consolidate_duplicate_record_ids(
-            source, ["gross_media_cost", "net_media_cost"]
+    def test_consolidates_two_cost_columns(self) -> None:
+        """Check that gross and net costs are summed independently."""
+        source = self.spark.createDataFrame(
+            [
+                ("TV", "B", "Quebec", Decimal("100.00"), Decimal("90.00")),
+                ("TV", "B", "Quebec", Decimal("50.00"), Decimal("40.00")),
+            ],
+            "source_platform string, source_record_id string, province string, "
+            "gross_media_cost decimal(18, 2), net_media_cost decimal(18, 2)",
         )
-        row = accepted.first()
-        self.assertEqual(row.gross_media_cost, Decimal("150.00"))
-        self.assertEqual(row.net_media_cost, Decimal("130.00"))
-        self.assertEqual(review.count(), 0)
+
+        accepted, review = consolidate_duplicate_record_ids(
+            source,
+            ["gross_media_cost", "net_media_cost"],
+        )
+
+        self.assertEqual(accepted.dtypes, source.dtypes)
+        self.assertEqual(
+            [tuple(row) for row in accepted.collect()],
+            [("TV", "B", "Quebec", Decimal("150.00"), Decimal("130.00"))],
+        )
+        self.assertEqual(review.take(1), [])

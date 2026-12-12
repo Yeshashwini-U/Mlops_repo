@@ -1,4 +1,23 @@
-"""Parse dates, standardize currency labels, and process spend values."""
+"""Standardize dates, currency, and spend values in Media Silver.
+
+Purpose
+    Apply the configured date and spend rules across the media platforms.
+
+Input
+    A PySpark DataFrame with standardized column names and the rules in
+    config/media.yml.
+
+Output
+    DataFrames with standardized values and status columns. The spend-spike
+    check returns flagged records with their comparison baseline.
+
+Operations
+    1. Standardize currency labels, parse spend dates, and assign fiscal years.
+    2. Parse amount fields and keep their source text for review.
+    3. Fill missing values using configured defaults and flag negative spend.
+    4. Convert eligible spend to CAD using fiscal-year exchange rates.
+    5. Identify spend spikes using the median for each comparison group.
+"""
 
 from pathlib import Path
 
@@ -14,23 +33,22 @@ def standardize_values(
     config_path: str | Path = MEDIA_CONFIG,
 ) -> DataFrame:
     """Standardize currency labels and assign fiscal years to parsed dates."""
-    with Path(config_path).open(encoding="utf-8") as config_file:
-        config = yaml.safe_load(config_file)
+    config = _load_config(config_path)
+    rules = config["value_standardization"]
+    aliases = rules["currency_aliases"]
 
-    settings = config["value_standardization"]
-    aliases = settings["currency_aliases"]
-    lookup = F.create_map(
+    currency_lookup = F.create_map(
         *(F.lit(value) for pair in aliases.items() for value in pair)
     )
     currency = F.col("currency_code")
-    cleaned = df.withColumn(
+    standardized = df.withColumn(
         "currency_code",
-        F.coalesce(F.element_at(lookup, F.upper(currency)), currency),
+        F.coalesce(F.element_at(currency_lookup, F.upper(currency)), currency),
     )
 
     return standardize_dates(
-        cleaned,
-        settings["date_formats"],
+        standardized,
+        rules["date_formats"],
         config["fiscal_calendar"]["years"],
     )
 
@@ -40,17 +58,18 @@ def standardize_dates(
     formats_by_platform: dict,
     fiscal_years: list,
 ) -> DataFrame:
-    """Prefer day-first for ambiguous slash dates and assign fiscal years."""
-    original = F.col("spend_date_raw")
+    """Parse spend dates and use day-first formatting for ambiguous slash dates."""
+    raw_date = F.col("spend_date_raw")
     candidates = [
         F.when(
             F.col("source_platform") == platform,
-            F.try_to_timestamp(original, F.lit(date_format)).cast("date"),
+            F.try_to_timestamp(raw_date, F.lit(date_format)).cast("date"),
         )
         for platform, formats in formats_by_platform.items()
         for date_format in formats
     ]
 
+    # Retain the source text and count distinct successful parses.
     parsed = df.withColumnRenamed("spend_date", "spend_date_raw").withColumn(
         "_date_candidates",
         F.array_distinct(F.array_compact(F.array(*candidates))),
@@ -58,8 +77,8 @@ def standardize_dates(
 
     candidate_count = F.size("_date_candidates")
     day_first_date = F.when(
-        original.rlike(r"^[0-9]{1,2}/[0-9]{1,2}/[0-9]{4}$"),
-        F.try_to_timestamp(original, F.lit("d/M/yyyy")).cast("date"),
+        raw_date.rlike(r"^[0-9]{1,2}/[0-9]{1,2}/[0-9]{4}$"),
+        F.try_to_timestamp(raw_date, F.lit("d/M/yyyy")).cast("date"),
     )
 
     parsed = parsed.withColumn(
@@ -68,11 +87,11 @@ def standardize_dates(
         .when(candidate_count > 1, day_first_date),
     )
 
-    date = F.col("spend_date")
+    spend_date = F.col("spend_date")
     fiscal_year = F.coalesce(
         *[
             F.when(
-                date.between(
+                spend_date.between(
                     F.lit(year["start_date"]).cast("date"),
                     F.lit(year["end_date"]).cast("date"),
                 ),
@@ -86,9 +105,9 @@ def standardize_dates(
         parsed.withColumn("fiscal_year", fiscal_year)
         .withColumn(
             "date_status",
-            F.when(original.isNull(), "missing")
-            .when((candidate_count > 1) & date.isNull(), "ambiguous")
-            .when(date.isNull(), "invalid")
+            F.when(raw_date.isNull(), "missing")
+            .when((candidate_count > 1) & spend_date.isNull(), "ambiguous")
+            .when(spend_date.isNull(), "invalid")
             .when(F.col("fiscal_year").isNull(), "out_of_fiscal_range")
             .otherwise("valid"),
         )
@@ -101,36 +120,43 @@ def standardize_amounts(
     platform: str,
     config_path: str | Path = MEDIA_CONFIG,
 ) -> DataFrame:
-    """Parse configured amount columns and keep the input text for quarantine."""
-    with Path(config_path).open(encoding="utf-8") as config_file:
-        rules = yaml.safe_load(config_file)["value_standardization"]["amount_formats"]
+    """Parse configured amount fields and retain the input text for quarantine."""
+    rules = _load_config(config_path)["value_standardization"]
+    amount_formats = rules["amount_formats"][platform]
 
-    for field, rule in rules[platform].items():
-        raw_field = f"{field}_raw"
-        candidate_field = f"_{field}_candidate"
-        status_field = f"{field}_status"
+    for name, amount_format in amount_formats.items():
+        raw_name = f"{name}_raw"
+        candidate_name = f"_{name}_candidate"
+        status_name = f"{name}_status"
+        target_type = amount_format["target_type"]
 
-        df = df.withColumnRenamed(field, raw_field)
-        original = F.col(raw_field)
-        stripped = F.regexp_replace(original, rule["prefix_pattern"], "$1")
-
-        df = df.withColumn(
-            candidate_field,
-            F.when(
-                stripped.rlike(rule["number_pattern"]),
-                F.regexp_replace(stripped, ",", ""),
-            ),
+        raw_amount = F.col(raw_name)
+        stripped_amount = F.regexp_replace(
+            raw_amount, amount_format["prefix_pattern"], "$1"
         )
-        df = df.withColumn(
-            field,
-            F.expr(f"try_cast(`{candidate_field}` AS {rule['target_type']})"),
+
+        # Check the amount format before removing commas and casting.
+        df = (
+            df.withColumnRenamed(name, raw_name)
+            .withColumn(
+                candidate_name,
+                F.when(
+                    stripped_amount.rlike(amount_format["number_pattern"]),
+                    F.regexp_replace(stripped_amount, ",", ""),
+                ),
+            )
+            .withColumn(
+                name,
+                F.expr(f"try_cast(`{candidate_name}` AS {target_type})"),
+            )
+            .withColumn(
+                status_name,
+                F.when(raw_amount.isNull(), "missing")
+                .when(F.col(name).isNull(), "invalid")
+                .otherwise("valid"),
+            )
+            .drop(candidate_name)
         )
-        df = df.withColumn(
-            status_field,
-            F.when(original.isNull(), "missing")
-            .when(F.col(field).isNull(), "invalid")
-            .otherwise("valid"),
-        ).drop(candidate_field)
 
     return df
 
@@ -140,9 +166,9 @@ def apply_spend_rules(
     amount_columns: list[str],
     config_path: str | Path = MEDIA_CONFIG,
 ) -> DataFrame:
-    """Fill missing spend and currency values and flag negative spend."""
-    with Path(config_path).open(encoding="utf-8") as config_file:
-        defaults = yaml.safe_load(config_file)["value_standardization"]["spend_defaults"]
+    """Fill missing currency and spend values and flag negative spend."""
+    rules = _load_config(config_path)["value_standardization"]
+    defaults = rules["spend_defaults"]
 
     df = df.withColumn(
         "currency_code",
@@ -150,18 +176,21 @@ def apply_spend_rules(
     )
 
     for name in amount_columns:
-        status = f"{name}_status"
-        default_amount = F.lit(defaults["missing_amount"]).cast(df.schema[name].dataType)
-
-        df = df.withColumn(
-            name,
-            F.when(F.col(status) == "missing", default_amount)
-            .otherwise(F.col(name)),
+        status_name = f"{name}_status"
+        default_amount = F.lit(defaults["missing_amount"]).cast(
+            df.schema[name].dataType
         )
-        df = df.withColumn(
-            status,
-            F.when(F.col(name) < 0, F.lit("negative"))
-            .otherwise(F.col(status)),
+
+        df = (
+            df.withColumn(
+                name,
+                F.when(F.col(status_name) == "missing", default_amount)
+                .otherwise(F.col(name)),
+            )
+            .withColumn(
+                status_name,
+                F.when(F.col(name) < 0, "negative").otherwise(F.col(status_name)),
+            )
         )
 
     return df
@@ -171,37 +200,41 @@ def convert_spend_to_cad(
     df: DataFrame,
     config_path: str | Path = MEDIA_CONFIG,
 ) -> DataFrame:
-    """Convert foreign spend using the transaction's fiscal-year rate."""
-    with Path(config_path).open(encoding="utf-8") as config_file:
-        config = yaml.safe_load(config_file)
-
+    """Convert eligible spend at the configured fiscal-year exchange rate."""
+    config = _load_config(config_path)
     fx = config["value_standardization"]["fx_conversion"]
-    target = fx["target_currency"]
-    currencies = fx["convertible_currencies"]
+    target_currency = fx["target_currency"]
+    convertible_currencies = fx["convertible_currencies"]
 
+    currency = F.col("currency_code")
+    fiscal_year = F.col("fiscal_year")
     rate_cases = []
+
     for period in config["fiscal_calendar"]["years"]:
         year = period["fiscal_year"]
-        for currency in currencies:
-            rate = fx["fixed_rates"][year][currency]
+
+        for source_currency in convertible_currencies:
+            configured_rate = fx["fixed_rates"][year][source_currency]
             rate_cases.append(
                 F.when(
-                    (F.col("fiscal_year") == year)
-                    & (F.col("currency_code") == currency),
-                    F.lit(str(rate)).cast("decimal(18,8)"),
+                    (fiscal_year == year) & (currency == source_currency),
+                    F.lit(str(configured_rate)).cast("decimal(18,8)"),
                 )
             )
 
-    eligible = F.col("currency_code").isin(*currencies) & (F.col("spend_amount") >= 0)
+    eligible = currency.isin(*convertible_currencies) & (F.col("spend_amount") >= 0)
+    rate = F.col("_cad_rate")
+    converted_amount = F.col("_cad_amount")
 
+    # Keep the amount and currency that entered the conversion step.
     checked = (
-        df.withColumn("currency_before_fx", F.col("currency_code"))
+        df.withColumn("currency_before_fx", currency)
         .withColumn("amount_before_fx", F.col("spend_amount"))
         .withColumn("_cad_rate", F.coalesce(*rate_cases))
         .withColumn(
             "_cad_amount",
             F.when(
-                eligible & (F.col("_cad_rate") > 0),
+                eligible & (rate > 0),
                 F.expr(
                     "try_cast(round(spend_amount * _cad_rate, 2) AS DECIMAL(18, 2))"
                 ),
@@ -213,22 +246,24 @@ def convert_spend_to_cad(
         checked.withColumn(
             "fx_quarantine_reason",
             F.when(
-                ~F.col("currency_before_fx").isin(target, *currencies),
-                F.lit("currency_unsupported"),
+                ~F.col("currency_before_fx").isin(
+                    target_currency, *convertible_currencies
+                ),
+                "currency_unsupported",
             )
             .when(
-                eligible & (F.col("_cad_rate").isNull() | (F.col("_cad_rate") <= 0)),
-                F.lit("fx_rate_missing"),
+                eligible & (rate.isNull() | (rate <= 0)),
+                "fx_rate_missing",
             )
-            .when(
-                eligible & F.col("_cad_amount").isNull(),
-                F.lit("fx_amount_invalid"),
-            ),
+            .when(eligible & converted_amount.isNull(), "fx_amount_invalid"),
         )
-        .withColumn("spend_amount", F.coalesce("_cad_amount", "amount_before_fx"))
+        .withColumn(
+            "spend_amount",
+            F.coalesce(converted_amount, F.col("amount_before_fx")),
+        )
         .withColumn(
             "currency_code",
-            F.when(F.col("_cad_amount").isNotNull(), F.lit(target))
+            F.when(converted_amount.isNotNull(), target_currency)
             .otherwise(F.col("currency_before_fx")),
         )
         .drop("_cad_rate", "_cad_amount")
@@ -242,20 +277,27 @@ def identify_spend_spikes(
     multiplier: float,
     min_records: int,
 ) -> DataFrame:
-    """Return unusually large positive amounts with their comparison baseline."""
+    """Flag positive spend that exceeds the configured multiple of its group median."""
     amount = F.col(amount_column)
-    positive = df.filter(amount > 0)
+    positive_spend = df.filter(amount > 0)
 
-    baseline = positive.groupBy(*group_columns).agg(
+    baseline = positive_spend.groupBy(*group_columns).agg(
         F.count("*").alias("baseline_records"),
         F.percentile_approx(amount, 0.5).alias("median_spend"),
     )
 
+    median_spend = F.col("median_spend")
     return (
-        positive.join(baseline, group_columns, "inner")
+        positive_spend.join(baseline, group_columns, "inner")
         .filter(
             (F.col("baseline_records") >= min_records)
-            & (amount > F.col("median_spend") * multiplier)
+            & (amount > median_spend * multiplier)
         )
-        .withColumn("multiple_of_median", F.round(amount / F.col("median_spend"), 2))
+        .withColumn("multiple_of_median", F.round(amount / median_spend, 2))
     )
+
+
+def _load_config(config_path: str | Path) -> dict:
+    """Read the media configuration for the current transformation."""
+    with Path(config_path).open(encoding="utf-8") as config_file:
+        return yaml.safe_load(config_file)
