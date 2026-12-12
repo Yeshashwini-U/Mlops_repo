@@ -6,7 +6,7 @@ from pyspark.sql import DataFrame, SparkSession, Window
 from pyspark.sql import functions as F
 
 WEEKLY_KEYS = (
-    "source_platform", "fiscal_year", "fiscal_week", "week_start",
+    "media_platform", "fiscal_year", "fiscal_week", "week_start",
     "week_end", "province", "banner", "campaign_id",
 )
 JOIN_KEYS = ("_province_key", "_banner_key")

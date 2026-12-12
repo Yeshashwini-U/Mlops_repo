@@ -8,7 +8,7 @@ Input
     and TV in the configured Databricks catalog.
 
 Output
-    The media_weekly_spend Gold Delta table with a source_platform column
+    The media_weekly_spend Gold Delta table with a media_platform column
     and the weekly spend fields from each platform.
 
 Operations
@@ -51,7 +51,7 @@ def consolidate_weekly_spend(spark: SparkSession, catalog: str) -> DataFrame:
     gold_schema = f"{catalog}.gold"
     platform_outputs = [
         spark.table(f"{gold_schema}.{table_name}").select(
-            F.lit(platform).alias("source_platform"),
+            F.lit(platform).alias("media_platform"),
             *WEEKLY_COLUMNS,
         )
         for platform, table_name in WEEKLY_TABLES
