@@ -1,4 +1,5 @@
-"""Allocate consolidated weekly media spend to stores by province and banner."""
+"""Allocate consolidated weekly media spend to stores by province and banner
+and publish the final Gold table as CSV to ADLS Gen2."""
 
 import argparse
 
@@ -86,6 +87,8 @@ def main() -> None:
     parser.add_argument("--media-table", required=True)
     parser.add_argument("--geography-table", required=True)
     parser.add_argument("--output-table", required=True)
+    parser.add_argument("--gold-adls-path", required=True)
+
     args = parser.parse_args()
     if args.output_table.lower() in {args.media_table.lower(), args.geography_table.lower()}:
         parser.error("Choose a separate output table")
@@ -107,10 +110,22 @@ def main() -> None:
             )
             if mismatches:
                 raise ValueError(f"Store allocations did not reconcile: {mismatches[0]}")
+
             allocation.drop("weekly_spend_cad").write.format("delta").mode("overwrite").saveAsTable(
                 args.output_table
             )
             print(f"Saved reconciled store allocations to {args.output_table}")
+
+            # Publish the final Gold Delta table as CSV to external ADLS.
+            (
+                spark.table(args.output_table)
+                .write.format("csv")
+                .mode("overwrite")
+                .option("header", "true")
+                .save(args.gold_adls_path)
+            )
+            print(f"Published Gold CSV to {args.gold_adls_path}")
+
         finally:
             allocation.unpersist()
     finally:

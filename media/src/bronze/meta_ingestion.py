@@ -1,144 +1,252 @@
-"""Read the original Meta CSV for the Media Bronze task in Databricks.
+"""
+PURPOSE:
+    Identify the latest Meta CSV file from ADLS Gen2
+    and ingest it into the Unity Catalog managed Bronze volume.
 
-Purpose
-    Check that the raw Meta file has the expected columns before Silver processing.
+INPUT:
+    ADLS Gen2 Meta source directory.
 
-Input
-    A headered Meta CSV in a Unity Catalog volume. The Databricks job
-    supplies the file path and can override the default Windows-1252 encoding.
+OUTPUT:
+    Latest Meta CSV in the managed Bronze volume.
 
-Output
-    A PySpark DataFrame with the original column names and string values.
-    The task logs the row count and can record the outcome in a Delta audit table.
-
-Operations
-    1. Read the existing CSV from the configured path.
-    2. Check that its column names and order match the Meta format.
-    3. Count the rows, log the result, and write an audit entry if configured.
+OPERATIONS:
+    1. List available CSV files.
+    2. Identify the latest file using its modification timestamp.
+    3. Validate source file size.
+    4. Copy the file into a temporary destination.
+    5. Verify file size and publish to the final destination.
+    6. Maintain execution logs and optional audit records.
 """
 
 import argparse
+import os
+from datetime import datetime, timezone
+from uuid import uuid4
 
-from pyspark.sql import DataFrame, SparkSession
+from databricks.sdk import WorkspaceClient
+from pyspark.sql import SparkSession
 
 from utils.audit import write_audit
 from utils.logger import get_logger
 
 
-META_COLUMNS = (
-    "meta_record_id_PK_SK",
-    "campaign_id",
-    "campaign_name",
-    "spend_date",
-    "province_name",
-    "amount_spent",
-    "retail_banner",
-    "currency_code",
-)
-
-DEFAULT_ENCODING = "windows-1252"
 PIPELINE = "media"
 LAYER = "bronze"
 TASK = "ingest_meta"
 
 
-def read_meta_csv(
-    spark: SparkSession,
-    source_path: str,
-    *,
-    encoding: str = DEFAULT_ENCODING,
-) -> DataFrame:
-    """Read the raw CSV and verify its header."""
-    # Read the source values as strings for Silver processing.
-    records = (
-        spark.read.option("header", True)
-        .option("inferSchema", False)
-        .option("encoding", encoding)
-        .option("escape", '"')
-        .option("mode", "FAILFAST")
-        .csv(source_path)
-    )
+def get_latest_csv(dbutils, source_path: str):
+    """Identify the latest CSV using its modification timestamp."""
 
-    # Check both the names and order of the source columns.
-    if tuple(records.columns) != META_COLUMNS:
-        raise ValueError(
-            f"Unexpected Meta CSV header at {source_path}. "
-            f"Expected {list(META_COLUMNS)}, found {records.columns}."
+    files = dbutils.fs.ls(source_path)
+
+    csv_files = [
+        file
+        for file in files
+        if not file.isDir()
+        and file.name.lower().endswith(".csv")
+    ]
+
+    if not csv_files:
+        raise FileNotFoundError(
+            f"No CSV files found in {source_path}"
         )
 
-    return records
+    latest_file = max(
+        csv_files,
+        key=lambda file: (file.modificationTime, file.name),
+    )
+
+    if latest_file.size <= 0:
+        raise ValueError(
+            f"Latest source file is empty: {latest_file.name}"
+        )
+
+    return latest_file
+
+
+def copy_latest_file(
+    dbutils,
+    source_file,
+    destination_path: str,
+) -> None:
+    """Copy and verify the latest CSV before publishing."""
+
+    destination_dir = os.path.dirname(destination_path)
+
+    dbutils.fs.mkdirs(destination_dir)
+
+    temporary_path = (
+        f"{destination_path}.{uuid4().hex}.tmp"
+    )
+
+    try:
+        copied = dbutils.fs.cp(
+            source_file.path,
+            temporary_path,
+        )
+
+        if not copied:
+            raise RuntimeError("Source file copy failed.")
+
+        copied_size = os.path.getsize(temporary_path)
+
+        if copied_size != source_file.size:
+            raise ValueError(
+                f"File size mismatch. "
+                f"Source: {source_file.size} bytes, "
+                f"Destination: {copied_size} bytes."
+            )
+
+        os.replace(temporary_path, destination_path)
+
+        if os.path.getsize(destination_path) != source_file.size:
+            raise ValueError(
+                "Final destination file size mismatch."
+            )
+
+    finally:
+        if os.path.exists(temporary_path):
+            os.remove(temporary_path)
 
 
 def run_meta_bronze(
-    spark: SparkSession,
+    dbutils,
     source_path: str,
+    destination_path: str,
     *,
-    encoding: str = DEFAULT_ENCODING,
     audit_table: str | None = None,
-) -> DataFrame:
-    """Run the Bronze read, log its result, and optionally audit it."""
+) -> None:
+    """Ingest the latest Meta CSV and record the outcome."""
+
     logger = get_logger(PIPELINE, LAYER, TASK)
+
     logger.info("Starting Meta Bronze ingestion")
 
+    spark = None
+
     try:
-        records = read_meta_csv(spark, source_path, encoding=encoding)
-        row_count = records.count()
+        if audit_table:
+            spark = (
+                SparkSession.builder
+                .appName("Media Bronze - Meta")
+                .getOrCreate()
+            )
+
+        latest_file = get_latest_csv(
+            dbutils,
+            source_path,
+        )
+
+        modified_at = datetime.fromtimestamp(
+            latest_file.modificationTime / 1000,
+            tz=timezone.utc,
+        ).isoformat()
+
+        logger.info(
+            "Latest source file: %s",
+            latest_file.name,
+        )
+
+        logger.info(
+            "Last modified timestamp: %s",
+            modified_at,
+        )
+
+        logger.info(
+            "Source file size: %s bytes",
+            latest_file.size,
+        )
+
+        copy_latest_file(
+            dbutils,
+            latest_file,
+            destination_path,
+        )
+
+        message = (
+            f"Meta ingestion completed successfully. "
+            f"Source file: {latest_file.name}; "
+            f"Modified at: {modified_at}; "
+            f"File size: {latest_file.size} bytes; "
+            f"Destination: {destination_path}"
+        )
+
+        logger.info("%s", message)
+
+        if audit_table:
+            write_audit(
+                spark,
+                audit_table,
+                PIPELINE,
+                LAYER,
+                TASK,
+                "SUCCESS",
+                None,
+                message,
+            )
+
     except Exception as error:
         logger.exception("Meta Bronze ingestion failed")
 
-        if audit_table:
-            # Preserve the original ingestion error if the audit write also fails.
+        if audit_table and spark is not None:
             try:
                 write_audit(
-                    spark, audit_table, PIPELINE, LAYER, TASK,
-                    "FAILED", 0, str(error),
+                    spark,
+                    audit_table,
+                    PIPELINE,
+                    LAYER,
+                    TASK,
+                    "FAILED",
+                    None,
+                    str(error),
                 )
+
             except Exception:
-                logger.exception("Could not write the Meta Bronze failure audit")
+                logger.exception(
+                    "Could not write the failure audit"
+                )
 
         raise
 
-    message = f"Meta Bronze header matched expected columns. Row count: {row_count:,}"
-    logger.info("%s", message)
-
-    if audit_table:
-        write_audit(
-            spark, audit_table, PIPELINE, LAYER, TASK,
-            "SUCCESS", row_count, message,
-        )
-
-    return records
+    finally:
+        if spark is not None:
+            spark.stop()
 
 
 def main() -> None:
-    """Run Meta Bronze with the parameters supplied by the Databricks job."""
-    parser = argparse.ArgumentParser(description="Read the Meta Bronze CSV.")
+    """Retrieve job parameters and execute Meta ingestion."""
+
+    parser = argparse.ArgumentParser(
+        description="Ingest latest Meta CSV from ADLS."
+    )
+
     parser.add_argument(
         "source_path",
-        help="Path to the original Meta CSV in the Unity Catalog volume.",
+        help="ADLS Gen2 source directory.",
     )
+
     parser.add_argument(
-        "--encoding",
-        default=DEFAULT_ENCODING,
-        help="Source CSV character encoding.",
+        "--destination-path",
+        required=True,
+        help="Destination CSV path in the managed volume.",
     )
+
     parser.add_argument(
         "--audit-table",
-        help="Optional audit table name, such as catalog.control.pipeline_audit.",
+        help="Optional Delta audit table name.",
     )
+
     args = parser.parse_args()
 
-    spark = SparkSession.builder.appName("Media Bronze - Meta").getOrCreate()
-    try:
-        records = run_meta_bronze(
-            spark,
-            args.source_path,
-            encoding=args.encoding,
-            audit_table=args.audit_table,
-        )
-        records.printSchema()
-    finally:
-        spark.stop()
+    dbutils = WorkspaceClient().dbutils
+
+    run_meta_bronze(
+        dbutils,
+        args.source_path,
+        args.destination_path,
+        audit_table=args.audit_table,
+    )
 
 
 if __name__ == "__main__":
