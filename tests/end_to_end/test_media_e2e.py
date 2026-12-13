@@ -51,7 +51,7 @@ def validate_media_end_to_end(spark: SparkSession, catalog: str) -> None:
 
     platform_outputs = [
         spark.table(f"{gold_schema}.{table_name}").select(
-            F.lit(platform).alias("source_platform"),
+            F.lit(platform).alias("media_platform"),
             *WEEKLY_COLUMNS,
         )
         for platform, table_name in PLATFORM_TABLES
@@ -59,7 +59,7 @@ def validate_media_end_to_end(spark: SparkSession, catalog: str) -> None:
     expected = reduce(DataFrame.unionByName, platform_outputs)
 
     actual = spark.table(f"{gold_schema}.media_weekly_spend").select(
-        "source_platform",
+        "media_platform",
         *WEEKLY_COLUMNS,
     )
 

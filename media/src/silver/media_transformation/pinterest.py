@@ -25,7 +25,10 @@ import argparse
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 
-from media.src.bronze.pinterest_ingestion import read_pinterest_csv
+from media.src.silver.common.common_cleaning import (
+    clean_common_fields,
+    read_media_csv,
+)
 from media.src.silver.common.column_standardization import (
     standardize_campaign_names,
     standardize_campaigns,
@@ -33,17 +36,16 @@ from media.src.silver.common.column_standardization import (
     standardize_province_banner,
     validate_province_banner_pair,
 )
-from media.src.silver.common.common_cleaning import clean_common_fields
-from media.src.silver.common.duplicate_handling import (
-    consolidate_duplicate_record_ids,
-    remove_exact_duplicates,
-    validate_record_id_uniqueness,
-)
 from media.src.silver.common.value_standardization import (
     apply_spend_rules,
     convert_spend_to_cad,
     standardize_amounts,
     standardize_values,
+)
+from media.src.silver.common.duplicate_handling import (
+    consolidate_duplicate_record_ids,
+    remove_exact_duplicates,
+    validate_record_id_uniqueness,
 )
 from media.src.silver.quarantine.quarantine_handler import split_quarantine
 from utils.audit import write_audit
@@ -55,6 +57,16 @@ LAYER = "silver"
 TASK = "clean_pinterest"
 PLATFORM = "Pinterest"
 
+PINTEREST_COLUMNS = (
+    "pinterest_record_id_PK_SK",
+    "pin_campaign_id",
+    "pin_campaign_name",
+    "spend_date",
+    "province_name",
+    "pinterest_spend",
+    "retail_banner",
+    "currency_code",
+)
 
 def clean_pinterest(
     df: DataFrame,
@@ -141,7 +153,7 @@ def main() -> None:
         logger.info("Starting Pinterest Silver cleaning")
         spark.conf.set("spark.sql.legacy.timeParserPolicy", "CORRECTED")
 
-        raw = read_pinterest_csv(spark, args.source_path)
+        raw = read_media_csv(spark, args.source_path, PINTEREST_COLUMNS, platform=PLATFORM,)
         campaign_master = spark.table(args.campaign_table)
         province_banner = spark.table(args.province_banner_table)
 

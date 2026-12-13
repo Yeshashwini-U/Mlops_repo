@@ -66,7 +66,7 @@ PLATFORM_TYPES = {
 }
 
 GOLD_TYPES = {
-    "source_platform": "string",
+    "media_platform": "string",
     "fiscal_year": "int",
     "fiscal_week": "int",
     "week_start": "date",
@@ -78,7 +78,7 @@ GOLD_TYPES = {
 }
 
 # Each row represents one platform, week, banner, and province.
-GOLD_KEY = ("source_platform", "week_start", "banner", "province")
+GOLD_KEY = ("media_platform", "week_start", "banner", "province")
 
 
 def expected_silver_types(platform: str) -> dict[str, str]:
@@ -133,7 +133,7 @@ def validate_media_gold(df: DataFrame) -> None:
 
     # Check the weekly value rules, then include all required fields.
     invalid_row = (
-        ~F.col("source_platform").isin(*PLATFORM_TYPES)
+        ~F.col("media_platform").isin(*PLATFORM_TYPES)
         | (F.col("fiscal_week") < 1)
         | (F.dayofweek("week_start") != 1)
         | (F.datediff("week_end", "week_start") != 6)
@@ -151,8 +151,8 @@ def validate_media_gold(df: DataFrame) -> None:
 
     # The value check limits the distinct labels to the six known platforms.
     present_platforms = {
-        row.source_platform
-        for row in df.select("source_platform").distinct().collect()
+        row.media_platform
+        for row in df.select("media_platform").distinct().collect()
     }
     missing_platforms = sorted(set(PLATFORM_TYPES) - present_platforms)
 
