@@ -27,7 +27,10 @@ import argparse
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 
-from media.src.bronze.flyers_ingestion import read_flyers_csv
+from media.src.silver.common.common_cleaning import (
+    clean_common_fields,
+    read_media_csv,
+)
 from media.src.silver.common.column_standardization import (
     standardize_campaign_names,
     standardize_campaigns,
@@ -35,17 +38,16 @@ from media.src.silver.common.column_standardization import (
     standardize_province_banner,
     validate_province_banner_pair,
 )
-from media.src.silver.common.common_cleaning import clean_common_fields
-from media.src.silver.common.duplicate_handling import (
-    consolidate_duplicate_record_ids,
-    remove_exact_duplicates,
-    validate_record_id_uniqueness,
-)
 from media.src.silver.common.value_standardization import (
     apply_spend_rules,
     convert_spend_to_cad,
     standardize_amounts,
     standardize_values,
+)
+from media.src.silver.common.duplicate_handling import (
+    consolidate_duplicate_record_ids,
+    remove_exact_duplicates,
+    validate_record_id_uniqueness,
 )
 from media.src.silver.quarantine.quarantine_handler import split_quarantine
 from utils.audit import write_audit
@@ -56,6 +58,20 @@ PIPELINE = "media"
 LAYER = "silver"
 TASK = "clean_flyers"
 PLATFORM = "Flyers"
+
+FLYERS_COLUMNS = (
+    "flyer_record_id_PK_SK",
+    "campaign_id_NK",
+    "flyer_campaign_name",
+    "distribution_date",
+    "province_name",
+    "retail_banner",
+    "distribution_type",
+    "copies_distributed",
+    "distribution_cost",
+    "printing_cost",
+    "currency_code",
+)
 
 COST_COLUMNS = ["distribution_cost", "printing_cost"]
 COPY_PLACEHOLDERS = (999999, 9999999)
@@ -227,7 +243,7 @@ def main() -> None:
         logger.info("Starting Flyers Silver cleaning")
         spark.conf.set("spark.sql.legacy.timeParserPolicy", "CORRECTED")
 
-        raw = read_flyers_csv(spark, args.source_path)
+        raw = read_media_csv(spark, args.source_path, FLYERS_COLUMNS, platform=PLATFORM)
         campaign_master = spark.table(args.campaign_table)
         province_banner = spark.table(args.province_banner_table)
 

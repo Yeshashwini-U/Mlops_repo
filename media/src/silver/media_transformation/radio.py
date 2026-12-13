@@ -26,7 +26,10 @@ import argparse
 from pyspark.sql import Column, DataFrame, SparkSession
 from pyspark.sql import functions as F
 
-from media.src.bronze.radio_ingestion import read_radio_csv
+from media.src.silver.common.common_cleaning import (
+    clean_common_fields,
+    read_media_csv,
+)
 from media.src.silver.common.column_standardization import (
     standardize_campaign_names,
     standardize_campaigns,
@@ -34,17 +37,16 @@ from media.src.silver.common.column_standardization import (
     standardize_province_banner,
     validate_province_banner_pair,
 )
-from media.src.silver.common.common_cleaning import clean_common_fields
-from media.src.silver.common.duplicate_handling import (
-    consolidate_duplicate_record_ids,
-    remove_exact_duplicates,
-    validate_record_id_uniqueness,
-)
 from media.src.silver.common.value_standardization import (
     apply_spend_rules,
     convert_spend_to_cad,
     standardize_amounts,
     standardize_values,
+)
+from media.src.silver.common.duplicate_handling import (
+    consolidate_duplicate_record_ids,
+    remove_exact_duplicates,
+    validate_record_id_uniqueness,
 )
 from media.src.silver.quarantine.quarantine_handler import split_quarantine
 from utils.audit import write_audit
@@ -57,6 +59,20 @@ TASK = "clean_radio"
 PLATFORM = "Radio"
 SPOTS_PLACEHOLDER = 99
 
+RADIO_COLUMNS = (
+    "radio_record_id_PK_SK",
+    "campaign_id_NK",
+    "campaign_name",
+    "broadcast_date",
+    "province_name",
+    "radio_station",
+    "ad_duration_seconds",
+    "spots_aired",
+    "gross_media_cost",
+    "net_media_cost",
+    "retail_banner",
+    "currency_code",
+)
 
 def _parse_positive_integer(df: DataFrame, field: str) -> DataFrame:
     """Parse signed whole numbers and keep the source text for validation."""
@@ -201,7 +217,7 @@ def main() -> None:
         logger.info("Starting Radio Silver cleaning")
         spark.conf.set("spark.sql.legacy.timeParserPolicy", "CORRECTED")
 
-        raw = read_radio_csv(spark, args.source_path)
+        raw = read_media_csv(spark, args.source_path, RADIO_COLUMNS, platform=PLATFORM)
         campaign_master = spark.table(args.campaign_table)
         province_banner = spark.table(args.province_banner_table)
 

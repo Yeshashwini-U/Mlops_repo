@@ -1,22 +1,26 @@
-"""Clean text formatting shared by all media platforms in Silver.
+"""Read staged media CSVs and apply shared text cleanup in Silver.
 
 Purpose
-    Apply consistent text cleanup before platform-specific rules run.
+    Load raw media records from Bronze and clean text consistently before
+    platform-specific rules run.
 
 Input
-    A PySpark DataFrame containing media records.
+    A staged media CSV with an expected header, or a PySpark DataFrame
+    containing media records.
 
 Output
-    A PySpark DataFrame with the same column names and order.
-    The cleanup applies to top-level string columns.
+    The CSV reader returns raw fields as strings. The cleanup returns a
+    DataFrame with the same column names and order, with top-level string
+    values standardized.
 
 Operations
-    1. Replace tabs and line breaks with spaces and remove other controls.
-    2. Trim edge whitespace and collapse repeated ordinary spaces.
-    3. Convert blanks and missing-value markers to Spark nulls.
+    1. Read the staged CSV and validate its header names and order.
+    2. Replace tabs and line breaks with spaces and remove other controls.
+    3. Trim edge whitespace and collapse repeated ordinary spaces.
+    4. Convert blanks and missing-value markers to Spark nulls.
 """
 
-from pyspark.sql import Column, DataFrame
+from pyspark.sql import Column, DataFrame, SparkSession
 from pyspark.sql import functions as F
 from pyspark.sql.types import StringType
 
@@ -24,6 +28,33 @@ from pyspark.sql.types import StringType
 # Include Unicode whitespace, such as non-breaking spaces, when trimming.
 EDGE_WHITESPACE = r"(?U)^\s+|\s+$"
 NULL_TOKENS = ("n/a", "null", "none")
+
+
+def read_media_csv(
+    spark: SparkSession,
+    source_path: str,
+    expected_columns: tuple[str, ...],
+    *,
+    platform: str,
+    encoding: str = "windows-1252",
+) -> DataFrame:
+    """Read a staged media CSV as strings and validate its header."""
+    records = (
+        spark.read.option("header", True)
+        .option("inferSchema", False)
+        .option("encoding", encoding)
+        .option("escape", '"')
+        .option("mode", "FAILFAST")
+        .csv(source_path)
+    )
+
+    if tuple(records.columns) != expected_columns:
+        raise ValueError(
+            f"Unexpected {platform} CSV header at {source_path}. "
+            f"Expected {list(expected_columns)}, found {records.columns}."
+        )
+
+    return records
 
 
 def strip_controls(column: Column) -> Column:
