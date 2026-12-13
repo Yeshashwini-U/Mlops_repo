@@ -85,18 +85,19 @@ def main() -> None:
     """Run the allocation as a standalone Databricks Python task."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--media-table", required=True)
-    parser.add_argument("--geography-table", required=True)
+    parser.add_argument("--geography-path", required=True)
     parser.add_argument("--output-table", required=True)
     parser.add_argument("--gold-adls-path", required=True)
 
     args = parser.parse_args()
-    if args.output_table.lower() in {args.media_table.lower(), args.geography_table.lower()}:
+    if args.output_table.lower() == args.media_table.lower():
         parser.error("Choose a separate output table")
 
     spark = SparkSession.builder.appName("Allocate weekly media spend").getOrCreate()
     try:
         allocation = allocate_weekly_spend(
-            spark.table(args.media_table), spark.table(args.geography_table)
+            spark.table(args.media_table),
+            spark.read.option("header", "true").csv(args.geography_path)
         ).cache()
         try:
             mismatches = (
