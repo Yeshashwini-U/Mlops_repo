@@ -54,7 +54,7 @@ def read_media_csv(
             f"Expected {list(expected_columns)}, found {records.columns}."
         )
 
-    return records
+    return records.repartition(8)
 
 
 def strip_controls(column: Column) -> Column:
