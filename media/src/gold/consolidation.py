@@ -55,6 +55,7 @@ def consolidate_weekly_spend(
 
     qualified_schema = f"{catalog}.{gold_schema}"
 
+    # Read each weekly table and label its rows with the source platform.
     platform_outputs = [
         spark.table(f"{qualified_schema}.{table_name}").select(
             F.lit(platform).alias("media_platform"),

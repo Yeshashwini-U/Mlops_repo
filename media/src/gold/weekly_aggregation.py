@@ -171,6 +171,7 @@ def aggregate_and_reconcile(
     daily = aggregate_daily_spend(silver)
     weekly = aggregate_weekly_spend(daily)
 
+    # Daily and weekly totals must match the Silver spend total.
     silver_total = silver.agg(
         F.sum("spend_amount")
     ).first()[0]
@@ -310,6 +311,7 @@ def run_incremental_gold(
     processed_rows = 0
     processed_years = []
 
+    # Rebuild only the fiscal years that Bronze marked as pending.
     for pending_file in pending_files:
 
         fiscal_year = int(
