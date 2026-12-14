@@ -178,7 +178,12 @@ def clean_flyers(
         total_invalid,
     )
 
-    silver_columns = [*standardized.columns, "currency_before_fx", "spend_amount"]
+    silver_columns = [
+        *standardized.columns,
+        "currency_before_fx",
+        "spend_amount",
+        "fiscal_year",
+    ]
     silver, quarantine = split_quarantine(
         checked,
         silver_columns,
@@ -250,7 +255,13 @@ def main() -> None:
         silver, quarantine = clean_flyers(raw, campaign_master, province_banner)
 
         # Refresh both output tables for this run.
-        silver.write.format("delta").mode("overwrite").saveAsTable(args.silver_table)
+        (
+            silver.write.format("delta")
+            .mode("overwrite")
+            .option("overwriteSchema", "true")
+            .partitionBy("fiscal_year")
+            .saveAsTable(args.silver_table)
+        )
         quarantine.write.format("delta").mode("overwrite").saveAsTable(
             args.quarantine_table
         )

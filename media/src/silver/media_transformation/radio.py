@@ -9,8 +9,8 @@ Input
     table, and the province-banner reference table.
 
 Output
-    A Silver Delta table with valid Radio records and a quarantine
-    Delta table with rejected records and their reasons.
+    A Silver Delta table with valid Radio records and a quarantine Delta
+    table with rejected records and their reasons.
 
 Operations
     1. Remove exact copies, clean text, and standardize columns and dates.
@@ -144,7 +144,12 @@ def clean_radio(
     checked = convert_spend_to_cad(checked)
 
     # Add Radio-specific checks to the shared quarantine rules.
-    silver_columns = [*standardized.columns, "currency_before_fx", "spend_amount"]
+    silver_columns = [
+        *standardized.columns,
+        "currency_before_fx",
+        "spend_amount",
+        "fiscal_year",
+    ]
     radio_reasons = (
         F.when(F.col("radio_station").isNull(), "radio_station_missing"),
         _positive_integer_reason("ad_duration_seconds"),
@@ -224,7 +229,13 @@ def main() -> None:
         silver, quarantine = clean_radio(raw, campaign_master, province_banner)
 
         # Refresh both output tables for this run.
-        silver.write.format("delta").mode("overwrite").saveAsTable(args.silver_table)
+        (
+            silver.write.format("delta")
+            .mode("overwrite")
+            .option("overwriteSchema", "true")
+            .partitionBy("fiscal_year")
+            .saveAsTable(args.silver_table)
+        )
         quarantine.write.format("delta").mode("overwrite").saveAsTable(
             args.quarantine_table
         )

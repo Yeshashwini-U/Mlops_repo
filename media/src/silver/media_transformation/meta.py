@@ -94,7 +94,9 @@ def clean_meta(
     checked = apply_spend_rules(checked, amount_columns)
     checked = convert_spend_to_cad(checked)
 
-    silver, quarantine = split_quarantine(checked, standardized.columns)
+    silver, quarantine = split_quarantine(
+        checked, [*standardized.columns, "fiscal_year"]
+    )
 
     # Resolve repeated IDs among valid rows and send conflicts to quarantine.
     silver, duplicate_conflicts = consolidate_duplicate_record_ids(
@@ -161,7 +163,13 @@ def main() -> None:
         silver, quarantine = clean_meta(raw, campaign_master, province_banner)
 
         # Refresh both output tables for this run.
-        silver.write.format("delta").mode("overwrite").saveAsTable(args.silver_table)
+        (
+            silver.write.format("delta")
+            .mode("overwrite")
+            .option("overwriteSchema", "true")
+            .partitionBy("fiscal_year")
+            .saveAsTable(args.silver_table)
+        )
         quarantine.write.format("delta").mode("overwrite").saveAsTable(
             args.quarantine_table
         )

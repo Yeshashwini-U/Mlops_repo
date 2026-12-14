@@ -9,8 +9,8 @@ Input
     table, and the province-banner reference table.
 
 Output
-    A Silver Delta table with valid TV records and a quarantine
-    Delta table with rejected records and their reasons.
+    A Silver Delta table with valid TV records and a quarantine Delta
+    table with rejected records and their reasons.
 
 Operations
     1. Remove exact copies, clean text, and standardize columns and dates.
@@ -160,7 +160,12 @@ def clean_tv(
         F.when(net_exceeds_gross, "net_exceeds_gross"),
     )
 
-    silver_columns = [*standardized.columns, "currency_before_fx", "spend_amount"]
+    silver_columns = [
+        *standardized.columns,
+        "currency_before_fx",
+        "spend_amount",
+        "fiscal_year",
+    ]
     silver, quarantine = split_quarantine(
         checked,
         silver_columns,
@@ -232,7 +237,13 @@ def main() -> None:
         silver, quarantine = clean_tv(raw, campaign_master, province_banner)
 
         # Refresh both output tables for this run.
-        silver.write.format("delta").mode("overwrite").saveAsTable(args.silver_table)
+        (
+            silver.write.format("delta")
+            .mode("overwrite")
+            .option("overwriteSchema", "true")
+            .partitionBy("fiscal_year")
+            .saveAsTable(args.silver_table)
+        )
         quarantine.write.format("delta").mode("overwrite").saveAsTable(
             args.quarantine_table
         )
