@@ -28,7 +28,7 @@ from utils.logger import get_logger
 from utils.audit import write_audit
 
 
-# Retrieve workflow parameters.
+# Retrieve workflow parameters from the geography job.
 dbutils.widgets.text("catalog", "")
 dbutils.widgets.text("city_path", "")
 dbutils.widgets.text("bronze_volume_path", "")
@@ -39,6 +39,7 @@ bronze_volume_path = dbutils.widgets.get("bronze_volume_path")
 
 logger = get_logger("geography", "bronze", "ingest_city")
 
+# Keep the last known row count available if the task fails early.
 row_count = 0
 
 try:

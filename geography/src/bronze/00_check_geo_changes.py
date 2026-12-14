@@ -4,6 +4,18 @@
 # environment_version = "6"
 # ///
 
+"""
+PURPOSE:
+    Detect whether geography source files changed since the last successful run.
+    The job uses these flags to decide whether Bronze, Silver, and Gold rerun.
+
+INPUT:
+    Catalog, Bronze volume path, and the province, city, city-FSA, and store master paths.
+
+OUTPUT:
+    Task values for each source change flag, any_geo_changed, and the current source hashes.
+"""
+
 import json
 
 from utils.hashing import detect_source_changes

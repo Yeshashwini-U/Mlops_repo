@@ -55,6 +55,7 @@ def get_yearly_files(dbutils, source_path: str) -> dict:
     files = dbutils.fs.ls(source_path)
     yearly_files = {}
 
+    # Keep one yearly CSV and reject names that do not match the fiscal pattern.
     for file in files:
 
         if file.isDir():
