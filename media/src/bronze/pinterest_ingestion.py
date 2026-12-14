@@ -40,6 +40,7 @@ def get_latest_csv(dbutils, source_path: str):
 
     files = dbutils.fs.ls(source_path)
 
+    # Ignore directories and non-CSV objects in the source folder.
     csv_files = [
         file
         for file in files
@@ -52,6 +53,7 @@ def get_latest_csv(dbutils, source_path: str):
             f"No CSV files found in {source_path}"
         )
 
+    # Prefer the newest file and use the name only to break timestamp ties.
     latest_file = max(
         csv_files,
         key=lambda file: (file.modificationTime, file.name),
