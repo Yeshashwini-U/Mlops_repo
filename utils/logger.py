@@ -15,6 +15,7 @@ def get_logger(pipeline, layer, task):
     )
 
     logger.setLevel(logging.INFO)
+    # Keep task logs on this handler instead of the parent logger.
     logger.propagate = False
 
     # Avoid duplicate log handlers.

@@ -39,6 +39,7 @@ def detect_source_changes(spark, source_paths, previous_hashes):
         current_hash = calculate_file_hash(spark, file_path)
         previous_hash = previous_hashes.get(source_name)
 
+        # A missing previous hash is treated as a change so the first run ingests.
         results[source_name] = {
             "changed": current_hash != previous_hash,
             "current_hash": current_hash,

@@ -67,6 +67,7 @@ def get_pending_files(
     platform: str,
 ) -> list:
     """Retrieve files that have not completed incremental processing."""
+    # Gold reads this list in fiscal-year order so retries stay stable.
 
     return (
         spark.table(table_name)

@@ -50,6 +50,7 @@ def reconcile_weekly_spend(media: DataFrame, allocation: DataFrame) -> DataFrame
         F.sum(F.col("allocated_spend_cad").cast("decimal(28,2)")).alias("allocated_cad"),
     )
 
+    # Keep weekly keys from either side so missing allocations are visible.
     joined = source.join(target, list(WEEKLY_KEYS), "full_outer")
     return joined.withColumn(
         "difference_cad",

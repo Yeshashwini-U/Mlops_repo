@@ -45,6 +45,7 @@ logger = get_logger("geography", "gold", "final_store_weights")
 try:
     logger.info("Final Geography publication started")
 
+    # Read the province weights that Media uses after publication.
     source = f"{catalog}.gold.province_store_weight"
 
     # -----------------------------------------------------

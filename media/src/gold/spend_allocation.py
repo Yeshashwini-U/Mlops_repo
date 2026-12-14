@@ -48,6 +48,7 @@ def allocate_weekly_spend(media: DataFrame, geography: DataFrame) -> DataFrame:
     if media.groupBy(*WEEKLY_KEYS).count().filter("count > 1").take(1):
         raise ValueError("Media contains duplicate weekly keys")
 
+    # Fail before allocation when a province and banner pair has no store.
     unmatched = (
         media.join(stores.select(*JOIN_KEYS).distinct(), list(JOIN_KEYS), "left_anti")
         .groupBy("province", "banner")
