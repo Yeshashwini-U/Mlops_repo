@@ -1,26 +1,28 @@
 """
 PURPOSE:
-    Identify the latest Google Ads CSV file from ADLS Gen2
-    and ingest it into the Unity Catalog managed Bronze volume.
+    Incrementally ingest new or modified Google Ads yearly CSV files
+    from ADLS Gen2 into the Unity Catalog managed Bronze volume.
 
 INPUT:
     ADLS Gen2 Google Ads source directory.
+    Media ingestion state control table.
 
 OUTPUT:
-    Latest Google Ads CSV in the managed Bronze volume.
+    Pending Google Ads CSV files in the managed Bronze volume.
 
 OPERATIONS:
-    1. List available CSV files.
-    2. Identify the latest file using its modification timestamp.
-    3. Validate source file size.
-    4. Copy the file into a temporary destination.
-    5. Verify file size and publish to the final destination.
-    6. Maintain execution logs and optional audit records.
+    1. Identify available yearly CSV files.
+    2. Generate SHA-256 checksums.
+    3. Compare checksums against the ingestion state table.
+    4. Skip previously processed unchanged files.
+    5. Copy and verify new, modified or pending files.
+    6. Register files as PENDING for downstream processing.
+    7. Maintain execution logs and audit records.
 """
 
 import argparse
 import os
-from datetime import datetime, timezone
+import re
 from uuid import uuid4
 
 from databricks.sdk import WorkspaceClient
@@ -28,49 +30,72 @@ from pyspark.sql import SparkSession
 
 from utils.audit import write_audit
 from utils.logger import get_logger
+from utils.hashing import calculate_file_hash
+from utils.ingestion_tracker import (
+    create_ingestion_state_table,
+    get_ingestion_state,
+    mark_pending,
+)
 
 
 PIPELINE = "media"
 LAYER = "bronze"
 TASK = "ingest_google_ads"
+PLATFORM = "Google Ads"
+
+FILE_PATTERN = re.compile(
+    r"Google_ads_FY(\d{4})\.csv",
+    re.IGNORECASE,
+)
 
 
-def get_latest_csv(dbutils, source_path: str):
-    """Identify the latest CSV using its modification timestamp."""
+def get_yearly_files(dbutils, source_path: str) -> dict:
+    """Identify Google Ads CSV files by fiscal year."""
 
     files = dbutils.fs.ls(source_path)
+    yearly_files = {}
 
-    csv_files = [
-        file
-        for file in files
-        if not file.isDir()
-        and file.name.lower().endswith(".csv")
-    ]
+    for file in files:
 
-    if not csv_files:
-        raise FileNotFoundError(
-            f"No CSV files found in {source_path}"
-        )
+        if file.isDir():
+            continue
 
-    latest_file = max(
-        csv_files,
-        key=lambda file: (file.modificationTime, file.name),
-    )
+        if not file.name.lower().endswith(".csv"):
+            continue
 
-    if latest_file.size <= 0:
-        raise ValueError(
-            f"Latest source file is empty: {latest_file.name}"
-        )
+        match = FILE_PATTERN.fullmatch(file.name)
 
-    return latest_file
+        if match is None:
+            raise ValueError(
+                f"Unexpected Google Ads filename: {file.name}. "
+                "Expected Google_ads_FY2024.csv format."
+            )
+
+        fiscal_year = int(match.group(1))
+
+        if fiscal_year in yearly_files:
+            raise ValueError(
+                f"Multiple Google Ads files found for FY{fiscal_year}"
+            )
+
+        if file.size <= 0:
+            raise ValueError(
+                f"Source file is empty: {file.name}"
+            )
+
+        yearly_files[fiscal_year] = file
+
+    return yearly_files
 
 
-def copy_latest_file(
+def copy_pending_file(
+    spark,
     dbutils,
     source_file,
     destination_path: str,
+    expected_checksum: str,
 ) -> None:
-    """Copy and verify the latest CSV before publishing."""
+    """Copy and verify a pending source file before publishing."""
 
     destination_dir = os.path.dirname(destination_path)
 
@@ -81,7 +106,7 @@ def copy_latest_file(
     )
 
     try:
-        # Copy the source without parsing or modifying the CSV.
+        # Copy the original CSV without modifying its contents.
         copied = dbutils.fs.cp(
             source_file.path,
             temporary_path,
@@ -100,17 +125,25 @@ def copy_latest_file(
                 f"Destination: {copied_size} bytes."
             )
 
-        # Replace the existing Bronze file after verification.
-        os.replace(temporary_path, destination_path)
+        # Verify the copied file checksum.
+        copied_checksum = calculate_file_hash(
+            spark,
+            temporary_path,
+        )
 
-        # Verify the final published file.
-        if os.path.getsize(destination_path) != source_file.size:
+        if copied_checksum != expected_checksum:
             raise ValueError(
-                "Final destination file size mismatch."
+                f"Checksum mismatch for {source_file.name}"
             )
 
+        # Publish the verified CSV to the staging directory.
+        os.replace(
+            temporary_path,
+            destination_path,
+        )
+
     finally:
-        # Remove temporary files if ingestion fails.
+
         if os.path.exists(temporary_path):
             os.remove(temporary_path)
 
@@ -120,66 +153,149 @@ def run_google_ads_bronze(
     source_path: str,
     destination_path: str,
     *,
+    state_table: str,
     audit_table: str | None = None,
 ) -> None:
-    """Ingest the latest Google Ads CSV and record the outcome."""
+    """Ingest only new, modified or pending Google Ads files."""
 
     logger = get_logger(PIPELINE, LAYER, TASK)
 
-    logger.info("Starting Google Ads Bronze ingestion")
+    logger.info("Starting Google Ads incremental Bronze ingestion")
 
     spark = None
 
     try:
-        if audit_table:
-            spark = (
-                SparkSession.builder
-                .appName("Media Bronze - Google Ads")
-                .getOrCreate()
-            )
+        spark = (
+            SparkSession.builder
+            .appName("Media Bronze - Google Ads")
+            .getOrCreate()
+        )
 
-        latest_file = get_latest_csv(
+        # Initialize the ingestion state control table.
+        create_ingestion_state_table(
+            spark,
+            state_table,
+        )
+
+        # Retrieve previously registered Google Ads files.
+        previous_state = get_ingestion_state(
+            spark,
+            state_table,
+            PLATFORM,
+        )
+
+        # Identify yearly CSV files in source ADLS.
+        yearly_files = get_yearly_files(
             dbutils,
             source_path,
         )
 
-        modified_at = datetime.fromtimestamp(
-            latest_file.modificationTime / 1000,
-            tz=timezone.utc,
-        ).isoformat()
+        if not yearly_files and not previous_state:
+            raise FileNotFoundError(
+                f"No Google Ads source files found in {source_path}"
+            )
 
-        logger.info(
-            "Latest source file: %s",
-            latest_file.name,
+        # Ensure previously pending files remain recoverable.
+        for fiscal_year, state in previous_state.items():
+
+            if (
+                state["status"] == "PENDING"
+                and fiscal_year not in yearly_files
+            ):
+                raise FileNotFoundError(
+                    f"Pending source file missing for FY{fiscal_year}"
+                )
+
+        # Maintain a separate staging directory for Google Ads.
+        staging_directory = os.path.join(
+            os.path.dirname(destination_path),
+            "google_ads_pending",
         )
 
-        logger.info(
-            "Last modified timestamp: %s",
-            modified_at,
-        )
+        ingested_files = []
+        skipped_files = []
 
-        logger.info(
-            "Source file size: %s bytes",
-            latest_file.size,
-        )
+        for fiscal_year, source_file in sorted(yearly_files.items()):
 
-        copy_latest_file(
-            dbutils,
-            latest_file,
-            destination_path,
-        )
+            current_checksum = calculate_file_hash(
+                spark,
+                source_file.path,
+            )
 
-        message = (
-            f"Google Ads ingestion completed successfully. "
-            f"Source file: {latest_file.name}; "
-            f"Modified at: {modified_at}; "
-            f"File size: {latest_file.size} bytes; "
-            f"Destination: {destination_path}"
-        )
+            existing_state = previous_state.get(fiscal_year)
+
+            # Skip unchanged files that completed processing.
+            if (
+                existing_state is not None
+                and existing_state["source_file"] == source_file.path
+                and existing_state["checksum"] == current_checksum
+                and existing_state["status"] == "SUCCESS"
+            ):
+
+                logger.info(
+                    "Skipping previously processed file: %s",
+                    source_file.name,
+                )
+
+                skipped_files.append(source_file.name)
+                continue
+
+            logger.info(
+                "Processing new, modified or pending file: %s",
+                source_file.name,
+            )
+
+            staged_path = os.path.join(
+                staging_directory,
+                f"Google_ads_FY{fiscal_year}.csv",
+            )
+
+            # Copy and verify the pending file in Bronze.
+            copy_pending_file(
+                spark,
+                dbutils,
+                source_file,
+                staged_path,
+                current_checksum,
+            )
+
+            # Register the file for downstream processing.
+            mark_pending(
+                spark,
+                state_table,
+                PLATFORM,
+                source_file.path,
+                fiscal_year,
+                current_checksum,
+            )
+
+            ingested_files.append(source_file.name)
+
+            logger.info(
+                "Successfully staged FY%s at %s",
+                fiscal_year,
+                staged_path,
+            )
+
+        if not ingested_files:
+
+            message = (
+                "No new or modified Google Ads files. "
+                "Incremental ingestion skipped."
+            )
+
+        else:
+
+            message = (
+                f"Google Ads incremental ingestion completed. "
+                f"Ingested files: {ingested_files}; "
+                f"Skipped files: {skipped_files}"
+            )
 
         logger.info("%s", message)
 
         if audit_table:
+
             write_audit(
                 spark,
                 audit_table,
@@ -196,7 +312,9 @@ def run_google_ads_bronze(
         logger.exception("Google Ads Bronze ingestion failed")
 
         if audit_table and spark is not None:
+
             try:
+
                 write_audit(
                     spark,
                     audit_table,
@@ -209,6 +327,7 @@ def run_google_ads_bronze(
                 )
 
             except Exception:
+
                 logger.exception(
                     "Could not write the failure audit"
                 )
@@ -216,26 +335,33 @@ def run_google_ads_bronze(
         raise
 
     finally:
+
         if spark is not None:
             spark.stop()
 
 
 def main() -> None:
-    """Retrieve job parameters and execute Google Ads ingestion."""
+    """Retrieve job parameters and execute incremental ingestion."""
 
     parser = argparse.ArgumentParser(
-        description="Ingest latest Google Ads CSV from ADLS."
+        description="Incrementally ingest Google Ads CSV files from ADLS."
     )
 
     parser.add_argument(
         "source_path",
-        help="ADLS Gen2 source directory.",
+        help="ADLS Gen2 Google Ads source directory.",
     )
 
     parser.add_argument(
         "--destination-path",
         required=True,
-        help="Destination CSV path in the managed volume.",
+        help="Existing destination CSV path in the managed volume.",
+    )
+
+    parser.add_argument(
+        "--state-table",
+        required=True,
+        help="Fully qualified ingestion state control table.",
     )
 
     parser.add_argument(
@@ -251,6 +377,7 @@ def main() -> None:
         dbutils,
         args.source_path,
         args.destination_path,
+        state_table=args.state_table,
         audit_table=args.audit_table,
     )
 
