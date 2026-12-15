@@ -49,7 +49,7 @@ resources:
         enabled: true
       parameters:
         - name: bronze_adls_path
-          default: abfss://bronze@geograp.dfs.core.windows.net/geography
+          default: abfss://geo@geograp.dfs.core.windows.net/bronze
         - name: catalog
           default: test_geo
         - name: city_fsa_path
