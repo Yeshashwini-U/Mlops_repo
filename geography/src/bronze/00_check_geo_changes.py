@@ -10,10 +10,12 @@ PURPOSE:
     The job uses these flags to decide whether Bronze, Silver, and Gold rerun.
 
 INPUT:
-    Catalog, Bronze volume path, and the province, city, city-FSA, and store master paths.
+    Catalog, Bronze ADLS path, and the province, city, city-FSA,
+    and store master paths.
 
 OUTPUT:
-    Task values for each source change flag, any_geo_changed, and the current source hashes.
+    Task values for each source change flag, any_geo_changed,
+    and the current source hashes.
 """
 
 import json
@@ -53,13 +55,10 @@ if not bronze_adls_path.startswith("abfss://"):
     raise ValueError("Invalid Bronze ADLS path")
 
 
-# Initialize schemas, Bronze ADLS directory and control tables
+# Initialize schemas and control tables
 try:
     for schema in ["bronze", "control", "silver", "gold"]:
         spark.sql(f"CREATE SCHEMA IF NOT EXISTS `{catalog}`.{schema}")
-
-    # Create the Bronze ADLS directory if it does not exist.
-    dbutils.fs.mkdirs(bronze_adls_path)
 
     spark.sql(f"""
         CREATE TABLE IF NOT EXISTS `{catalog}`.control.pipeline_audit (
