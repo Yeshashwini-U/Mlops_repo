@@ -1,20 +1,18 @@
-"""Read staged media CSVs and apply shared text cleanup in Silver.
+"""Read media data from Bronze and apply shared text cleanup in Silver.
 
 Purpose
     Load raw media records from Bronze and clean text consistently before
     platform-specific rules run.
 
 Input
-    A staged media CSV with an expected header, or a PySpark DataFrame
+    A Bronze External CSV Table, CSV file, or PySpark DataFrame
     containing media records.
 
 Output
-    The CSV reader returns raw fields as strings. The cleanup returns a
-    DataFrame with the same column names and order, with top-level string
-    values standardized.
+    Raw fields as strings and standardized text values.
 
 Operations
-    1. Read the staged CSV and validate its header names and order.
+    1. Read Bronze data and validate column names and order.
     2. Replace tabs and line breaks with spaces and remove other controls.
     3. Trim edge whitespace and collapse repeated ordinary spaces.
     4. Convert blanks and missing-value markers to Spark nulls.
@@ -38,7 +36,8 @@ def read_media_csv(
     platform: str,
     encoding: str = "windows-1252",
 ) -> DataFrame:
-    """Read a staged media CSV as strings and validate its header."""
+    """Read a media CSV as strings and validate its header."""
+
     records = (
         spark.read.option("header", True)
         .option("inferSchema", False)
@@ -51,6 +50,26 @@ def read_media_csv(
     if tuple(records.columns) != expected_columns:
         raise ValueError(
             f"Unexpected {platform} CSV header at {source_path}. "
+            f"Expected {list(expected_columns)}, found {records.columns}."
+        )
+
+    return records.repartition(8)
+
+
+def read_media_table(
+    spark: SparkSession,
+    bronze_table: str,
+    expected_columns: tuple[str, ...],
+    *,
+    platform: str,
+) -> DataFrame:
+    """Read a Bronze External CSV Table and validate its columns."""
+
+    records = spark.table(bronze_table)
+
+    if tuple(records.columns) != expected_columns:
+        raise ValueError(
+            f"Unexpected {platform} columns in {bronze_table}. "
             f"Expected {list(expected_columns)}, found {records.columns}."
         )
 

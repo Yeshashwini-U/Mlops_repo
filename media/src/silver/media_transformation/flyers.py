@@ -5,7 +5,7 @@ Purpose
     records that require review.
 
 Input
-    The raw Flyers CSV in a Unity Catalog volume, the campaign master
+    The Flyers Bronze External CSV Table, the campaign master
     table, and the province-banner reference table.
 
 Output
@@ -29,7 +29,7 @@ from pyspark.sql import functions as F
 
 from media.src.silver.common.common_cleaning import (
     clean_common_fields,
-    read_media_csv,
+    read_media_table,
 )
 from media.src.silver.common.column_standardization import (
     standardize_campaign_names,
@@ -211,9 +211,9 @@ def main() -> None:
     """Run Flyers Silver with the parameters supplied by the Databricks job."""
     parser = argparse.ArgumentParser(description="Run the Flyers Silver task.")
     parser.add_argument(
-        "--source-path",
+        "--bronze-table",
         required=True,
-        help="Path to the original Flyers CSV in the Unity Catalog volume.",
+        help="Fully qualified Flyers Bronze External CSV Table.",
     )
     parser.add_argument(
         "--campaign-table",
@@ -248,7 +248,7 @@ def main() -> None:
         logger.info("Starting Flyers Silver cleaning")
         spark.conf.set("spark.sql.legacy.timeParserPolicy", "CORRECTED")
 
-        raw = read_media_csv(spark, args.source_path, FLYERS_COLUMNS, platform=PLATFORM)
+        raw = read_media_table(spark, args.bronze_table, FLYERS_COLUMNS, platform=PLATFORM)
         campaign_master = spark.table(args.campaign_table)
         province_banner = spark.table(args.province_banner_table)
 

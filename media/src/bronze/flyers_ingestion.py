@@ -1,21 +1,7 @@
 """
 PURPOSE:
-    Identify the latest Flyers CSV file from ADLS Gen2
-    and ingest it into the Unity Catalog managed Bronze volume.
-
-INPUT:
-    ADLS Gen2 Flyers source directory.
-
-OUTPUT:
-    Latest Flyers CSV in the managed Bronze volume.
-
-OPERATIONS:
-    1. List available CSV files.
-    2. Identify the latest file using its modification timestamp.
-    3. Validate source file size.
-    4. Copy the file into a temporary destination.
-    5. Verify file size and publish to the final destination.
-    6. Maintain execution logs and optional audit records.
+    Ingest the latest Flyers CSV into Bronze ADLS storage
+    and register it as an External CSV Table.
 """
 
 import argparse
@@ -40,81 +26,67 @@ def get_latest_csv(dbutils, source_path: str):
 
     files = dbutils.fs.ls(source_path)
 
-    # Ignore directories and non-CSV objects in the source folder.
     csv_files = [
-        file
-        for file in files
-        if not file.isDir()
-        and file.name.lower().endswith(".csv")
+        file for file in files
+        if not file.isDir() and file.name.lower().endswith(".csv")
     ]
 
     if not csv_files:
-        raise FileNotFoundError(
-            f"No CSV files found in {source_path}"
-        )
+        raise FileNotFoundError(f"No CSV files found in {source_path}")
 
-    # Prefer the newest file and use the name only to break timestamp ties.
     latest_file = max(
         csv_files,
         key=lambda file: (file.modificationTime, file.name),
     )
 
     if latest_file.size <= 0:
-        raise ValueError(
-            f"Latest source file is empty: {latest_file.name}"
-        )
+        raise ValueError(f"Latest source file is empty: {latest_file.name}")
 
     return latest_file
 
 
-def copy_latest_file(
-    dbutils,
-    source_file,
-    destination_path: str,
-) -> None:
+def get_file_info(dbutils, path):
+    return next(
+        (
+            file for file in dbutils.fs.ls(os.path.dirname(path))
+            if file.name == os.path.basename(path) and not file.isDir()
+        ),
+        None,
+    )
+
+
+def copy_latest_file(dbutils, source_file, destination_path: str):
     """Copy and verify the latest CSV before publishing."""
 
     destination_dir = os.path.dirname(destination_path)
-
     dbutils.fs.mkdirs(destination_dir)
 
-    temporary_path = (
-        f"{destination_path}.{uuid4().hex}.tmp"
-    )
+    temporary_path = f"{destination_dir}/_{uuid4().hex}.tmp"
 
     try:
-        # Copy the source without parsing or modifying the CSV.
-        copied = dbutils.fs.cp(
-            source_file.path,
-            temporary_path,
-        )
-
-        if not copied:
+        if not dbutils.fs.cp(source_file.path, temporary_path):
             raise RuntimeError("Source file copy failed.")
 
-        # Verify the copied file size.
-        copied_size = os.path.getsize(temporary_path)
+        copied_file = get_file_info(dbutils, temporary_path)
 
-        if copied_size != source_file.size:
-            raise ValueError(
-                f"File size mismatch. "
-                f"Source: {source_file.size} bytes, "
-                f"Destination: {copied_size} bytes."
-            )
+        if copied_file is None or copied_file.size != source_file.size:
+            raise ValueError("Copied file size mismatch.")
 
-        # Replace the existing Bronze file only after verification.
-        os.replace(temporary_path, destination_path)
+        if get_file_info(dbutils, destination_path) is not None:
+            if not dbutils.fs.rm(destination_path):
+                raise RuntimeError("Unable to remove previous Bronze CSV.")
 
-        # Verify the final published file.
-        if os.path.getsize(destination_path) != source_file.size:
-            raise ValueError(
-                "Final destination file size mismatch."
-            )
+        if not dbutils.fs.mv(temporary_path, destination_path):
+            raise RuntimeError("Unable to publish Bronze CSV.")
+
+        final_file = get_file_info(dbutils, destination_path)
+
+        if final_file is None or final_file.size != source_file.size:
+            raise ValueError("Final destination file size mismatch.")
 
     finally:
-        # Remove temporary files if ingestion fails.
-        if os.path.exists(temporary_path):
-            os.remove(temporary_path)
+        if get_file_info(dbutils, temporary_path) is not None:
+            dbutils.fs.rm(temporary_path)
 
 
 def run_flyers_bronze(
@@ -122,54 +94,40 @@ def run_flyers_bronze(
     source_path: str,
     destination_path: str,
     *,
+    bronze_table: str,
     audit_table: str | None = None,
 ) -> None:
-    """Ingest the latest Flyers CSV and record the outcome."""
 
     logger = get_logger(PIPELINE, LAYER, TASK)
-
     logger.info("Starting Flyers Bronze ingestion")
 
     spark = None
 
     try:
-        if audit_table:
-            spark = (
-                SparkSession.builder
-                .appName("Media Bronze - Flyers")
-                .getOrCreate()
-            )
+        spark = SparkSession.builder.appName(
+            "Media Bronze - Flyers"
+        ).getOrCreate()
 
-        latest_file = get_latest_csv(
-            dbutils,
-            source_path,
-        )
+        latest_file = get_latest_csv(dbutils, source_path)
 
         modified_at = datetime.fromtimestamp(
             latest_file.modificationTime / 1000,
             tz=timezone.utc,
         ).isoformat()
 
-        logger.info(
-            "Latest source file: %s",
-            latest_file.name,
-        )
+        logger.info("Latest source file: %s", latest_file.name)
+        logger.info("Last modified timestamp: %s", modified_at)
+        logger.info("Source file size: %s bytes", latest_file.size)
 
-        logger.info(
-            "Last modified timestamp: %s",
-            modified_at,
-        )
+        copy_latest_file(dbutils, latest_file, destination_path)
 
-        logger.info(
-            "Source file size: %s bytes",
-            latest_file.size,
-        )
-
-        copy_latest_file(
-            dbutils,
-            latest_file,
-            destination_path,
-        )
+        # Register the External CSV Table.
+        spark.sql(f"""
+            CREATE TABLE IF NOT EXISTS {bronze_table}
+            USING CSV
+            OPTIONS (header = 'true', inferSchema = 'false')
+            LOCATION '{os.path.dirname(destination_path)}'
+        """)
 
         message = (
             f"Flyers ingestion completed successfully. "
@@ -183,37 +141,21 @@ def run_flyers_bronze(
 
         if audit_table:
             write_audit(
-                spark,
-                audit_table,
-                PIPELINE,
-                LAYER,
-                TASK,
-                "SUCCESS",
-                None,
-                message,
+                spark, audit_table, PIPELINE, LAYER,
+                TASK, "SUCCESS", None, message,
             )
 
     except Exception as error:
-
         logger.exception("Flyers Bronze ingestion failed")
 
         if audit_table and spark is not None:
             try:
                 write_audit(
-                    spark,
-                    audit_table,
-                    PIPELINE,
-                    LAYER,
-                    TASK,
-                    "FAILED",
-                    None,
-                    str(error),
+                    spark, audit_table, PIPELINE, LAYER,
+                    TASK, "FAILED", None, str(error),
                 )
-
             except Exception:
-                logger.exception(
-                    "Could not write the failure audit"
-                )
+                logger.exception("Could not write the failure audit")
 
         raise
 
@@ -223,36 +165,23 @@ def run_flyers_bronze(
 
 
 def main() -> None:
-    """Retrieve job parameters and execute Flyers ingestion."""
 
     parser = argparse.ArgumentParser(
         description="Ingest latest Flyers CSV from ADLS."
     )
 
-    parser.add_argument(
-        "source_path",
-        help="ADLS Gen2 source directory.",
-    )
-
-    parser.add_argument(
-        "--destination-path",
-        required=True,
-        help="Destination CSV path in the managed volume.",
-    )
-
-    parser.add_argument(
-        "--audit-table",
-        help="Optional Delta audit table name.",
-    )
+    parser.add_argument("source_path")
+    parser.add_argument("--destination-path", required=True)
+    parser.add_argument("--bronze-table", required=True)
+    parser.add_argument("--audit-table")
 
     args = parser.parse_args()
 
-    dbutils = WorkspaceClient().dbutils
-
     run_flyers_bronze(
-        dbutils,
+        WorkspaceClient().dbutils,
         args.source_path,
         args.destination_path,
+        bronze_table=args.bronze_table,
         audit_table=args.audit_table,
     )
 

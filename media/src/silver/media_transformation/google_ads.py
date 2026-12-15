@@ -5,7 +5,7 @@ Purpose
     previously processed historical data.
 
 Input
-    Pending CSV files in the Bronze Managed Volume, ingestion state,
+    Persistent Bronze External CSV Table, ingestion state,
     campaign master, and province-banner reference tables.
 
 Output
@@ -21,15 +21,11 @@ Operations
 """
 
 import argparse
-import posixpath
 
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 
-from media.src.silver.common.common_cleaning import (
-    clean_common_fields,
-    read_media_csv,
-)
+from media.src.silver.common.common_cleaning import clean_common_fields
 from media.src.silver.common.column_standardization import (
     standardize_campaign_names,
     standardize_campaigns,
@@ -130,9 +126,9 @@ def main() -> None:
     )
 
     parser.add_argument(
-        "--source-path",
+        "--bronze-table",
         required=True,
-        help="Existing Google Ads Bronze CSV path.",
+        help="Fully qualified Google Ads Bronze External CSV Table.",
     )
 
     parser.add_argument(
@@ -238,11 +234,6 @@ def main() -> None:
         campaign_master = spark.table(args.campaign_table)
         province_banner = spark.table(args.province_banner_table)
 
-        staging_directory = posixpath.join(
-            posixpath.dirname(args.source_path),
-            "google_ads_pending",
-        )
-
         processed_rows = 0
         processed_quarantine_rows = 0
         processed_years = []
@@ -251,22 +242,23 @@ def main() -> None:
 
             fiscal_year = int(pending_file["fiscal_year"])
 
-            staged_path = posixpath.join(
-                staging_directory,
-                f"Google_ads_FY{fiscal_year}.csv",
-            )
-
             logger.info(
                 "Starting incremental Silver processing for FY%s",
                 fiscal_year,
             )
 
-            raw = read_media_csv(
-                spark,
-                staged_path,
-                GOOGLE_ADS_COLUMNS,
-                platform=PLATFORM,
+            # Read only the pending fiscal-year CSV from the Bronze table.
+            raw = spark.table(args.bronze_table).filter(
+                F.col("_metadata.file_name") == f"Google_ads_FY{fiscal_year}.csv"
             )
+
+            if tuple(raw.columns) != GOOGLE_ADS_COLUMNS:
+                raise ValueError(
+                    f"Unexpected {PLATFORM} CSV header in {args.bronze_table}. "
+                    f"Expected {list(GOOGLE_ADS_COLUMNS)}, found {raw.columns}."
+                )
+
+            raw = raw.repartition(8)
 
             silver, quarantine = clean_google_ads(
                 raw,

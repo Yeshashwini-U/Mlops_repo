@@ -19,8 +19,7 @@ Operations
     4. Selectively overwrite pending fiscal years for Google Ads.
     5. Retain full-refresh processing for other platforms.
     6. Update ingestion state after successful Gold processing.
-    7. Clean up successfully processed staged files.
-    8. Maintain execution logs and audit records.
+    7. Maintain execution logs and audit records.
 """
 
 import argparse
@@ -33,9 +32,7 @@ from pyspark.sql import functions as F
 from media.src.silver.common.column_standardization import MEDIA_CONFIG
 from utils.audit import write_audit
 from utils.logger import get_logger
-from utils.hashing import calculate_file_hash
 from utils.ingestion_tracker import (
-    get_ingestion_state,
     get_pending_files,
     mark_success,
 )
@@ -198,80 +195,6 @@ def aggregate_and_reconcile(
     return weekly, weekly_total
 
 
-def cleanup_successful_files(
-    spark: SparkSession,
-    state_table: str,
-    source_path: str,
-    logger,
-) -> None:
-    """Remove successful staged files while preserving source ADLS."""
-
-    staging_directory = (
-        Path(source_path).parent / "google_ads_pending"
-    )
-
-    state = get_ingestion_state(
-        spark,
-        state_table,
-        PLATFORM,
-    )
-
-    for fiscal_year, record in state.items():
-
-        if record["status"] != "SUCCESS":
-            continue
-
-        staged_path = (
-            staging_directory
-            / f"Google_ads_FY{fiscal_year}.csv"
-        )
-
-        if not staged_path.is_file():
-            continue
-
-        try:
-
-            # Confirm that the original source is still available
-            # and matches the successfully processed checksum.
-            source_checksum = calculate_file_hash(
-                spark,
-                record["source_file"],
-            )
-
-            staged_checksum = calculate_file_hash(
-                spark,
-                str(staged_path),
-            )
-
-            if (
-                source_checksum != record["checksum"]
-                or staged_checksum != record["checksum"]
-            ):
-
-                logger.warning(
-                    "Cleanup skipped for FY%s due to checksum mismatch",
-                    fiscal_year,
-                )
-
-                continue
-
-            # Delete only the temporary Bronze copy.
-            staged_path.unlink()
-
-            logger.info(
-                "Successfully removed staged file: %s",
-                staged_path,
-            )
-
-        except Exception:
-
-            logger.exception(
-                "Bronze cleanup failed for FY%s. "
-                "Cleanup can be retried in the next run.",
-                fiscal_year,
-            )
-
-
 def run_incremental_gold(
     spark: SparkSession,
     args,
@@ -292,14 +215,6 @@ def run_incremental_gold(
             raise RuntimeError(
                 "Required Google Ads Gold table is missing."
             )
-
-        # Retry cleanup of successful files if necessary.
-        cleanup_successful_files(
-            spark,
-            args.state_table,
-            args.source_path,
-            logger,
-        )
 
         message = (
             "No pending Google Ads files. "
@@ -414,14 +329,6 @@ def run_incremental_gold(
             weekly_total,
         )
 
-    # Remove temporary copies of successfully processed files.
-    cleanup_successful_files(
-        spark,
-        args.state_table,
-        args.source_path,
-        logger,
-    )
-
     message = (
         "Incremental Google Ads Gold completed. "
         f"Fiscal years={processed_years}, "
@@ -490,18 +397,7 @@ def main() -> None:
         help="Ingestion state table for Google Ads incremental mode.",
     )
 
-    parser.add_argument(
-        "--source-path",
-        help="Existing Google Ads Bronze CSV path.",
-    )
-
     args = parser.parse_args()
-
-    if args.state_table and not args.source_path:
-
-        parser.error(
-            "--source-path is required for incremental processing."
-        )
 
     if args.state_table:
 
