@@ -95,8 +95,6 @@ try:
         LOCATION '{bronze_directory}'
     """)
 
-    spark.sql(f"REFRESH TABLE {bronze_table}")
-
     # -----------------------------------------------------
     # SUCCESS LOGGING AND AUDITING
     # -----------------------------------------------------
