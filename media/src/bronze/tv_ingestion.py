@@ -125,7 +125,14 @@ def run_tv_bronze(
         spark.sql(f"""
             CREATE TABLE IF NOT EXISTS {bronze_table}
             USING CSV
-            OPTIONS (header = 'true', inferSchema = 'false')
+            OPTIONS (
+                header = 'true',
+                inferSchema = 'false',
+                encoding = 'windows-1252',
+                escape = '"',
+                mode = 'FAILFAST',
+                enforceSchema = 'false'
+            )
             LOCATION '{os.path.dirname(destination_path)}'
         """)
 
