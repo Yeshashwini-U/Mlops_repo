@@ -48,8 +48,8 @@ resources:
       queue:
         enabled: true
       parameters:
-        - name: bronze_volume_path
-          default: /Volumes/test_geo/bronze/raw_data/
+        - name: bronze_adls_path
+          default: abfss://bronze@geograp.dfs.core.windows.net/geography
         - name: catalog
           default: test_geo
         - name: city_fsa_path

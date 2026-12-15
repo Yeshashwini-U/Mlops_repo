@@ -25,13 +25,13 @@ from utils.hashing import detect_source_changes
 sources = ["province", "city", "city_fsa", "store_master"]
 
 dbutils.widgets.text("catalog", "")
-dbutils.widgets.text("bronze_volume_path", "")
+dbutils.widgets.text("bronze_adls_path", "")
 
 for source in sources:
     dbutils.widgets.text(f"{source}_path", "")
 
 catalog = dbutils.widgets.get("catalog")
-bronze_volume_path = dbutils.widgets.get("bronze_volume_path")
+bronze_adls_path = dbutils.widgets.get("bronze_adls_path").rstrip("/")
 
 source_paths = {
     source: dbutils.widgets.get(f"{source}_path")
@@ -43,40 +43,23 @@ source_paths = {
 if not catalog or not all(source_paths.values()):
     raise ValueError("Catalog and all Geography source paths are required")
 
-if not bronze_volume_path:
-    raise ValueError("Bronze Volume path is required")
+if not bronze_adls_path:
+    raise ValueError("Bronze ADLS path is required")
 
 if not catalog.replace("_", "").isalnum():
     raise ValueError(f"Invalid catalog name: {catalog}")
 
-if bronze_volume_path.rstrip("/") != f"/Volumes/{catalog}/bronze/raw_data":
-    raise ValueError("Invalid Bronze Volume path")
+if not bronze_adls_path.startswith("abfss://"):
+    raise ValueError("Invalid Bronze ADLS path")
 
 
-# Initialize schemas, Bronze Managed Volume and control tables
+# Initialize schemas, Bronze ADLS directory and control tables
 try:
     for schema in ["bronze", "control", "silver", "gold"]:
         spark.sql(f"CREATE SCHEMA IF NOT EXISTS `{catalog}`.{schema}")
 
-    # Create the Bronze Managed Volume if it does not exist.
-    # Unity Catalog manages the underlying storage location.
-    spark.sql(f"""
-        CREATE VOLUME IF NOT EXISTS `{catalog}`.bronze.raw_data
-    """)
-
-    # Ensure the existing Bronze Volume is a Managed Volume.
-    volume_details = spark.sql(f"""
-        SELECT VOLUME_TYPE AS volume_type
-        FROM `{catalog}`.information_schema.volumes
-        WHERE VOLUME_SCHEMA = 'bronze'
-          AND VOLUME_NAME = 'raw_data'
-    """).first()
-
-    if volume_details is None:
-        raise ValueError("Bronze raw_data Volume not found")
-
-    if volume_details["volume_type"] != "MANAGED":
-        raise ValueError("Bronze raw_data must be a Managed Volume")
+    # Create the Bronze ADLS directory if it does not exist.
+    dbutils.fs.mkdirs(bronze_adls_path)
 
     spark.sql(f"""
         CREATE TABLE IF NOT EXISTS `{catalog}`.control.pipeline_audit (
@@ -102,7 +85,7 @@ except Exception as error:
     if "PERMISSION_DENIED" in str(error) or "Insufficient privileges" in str(error):
         raise PermissionError(
             f"Insufficient permissions to initialize catalog '{catalog}'. "
-            "Verify catalog, schema, Volume and table creation privileges."
+            "Verify catalog, schema, external location and table creation privileges."
         ) from error
     raise
 
@@ -120,7 +103,7 @@ previous_hashes = {
 results = detect_source_changes(spark, source_paths, previous_hashes)
 
 
-# Define the expected CSV files in the Bronze Volume
+# Define the expected CSV files in Bronze ADLS
 bronze_files = {
     "province": "PROVINCE.csv",
     "city": "CITY.csv",
@@ -129,17 +112,72 @@ bronze_files = {
 }
 
 
-# Retrieve physically ingested CSV files from the Bronze Volume
-existing_files = {
-    file.name
-    for file in dbutils.fs.ls(bronze_volume_path)
-    if file.isFile()
+# Define the expected Bronze external CSV tables
+bronze_tables = {
+    "province": "province_raw",
+    "city": "city_raw",
+    "city_fsa": "city_fsa_raw",
+    "store_master": "store_master_raw"
 }
 
 
-# Check whether physical Bronze ingestion is required
+# Retrieve registered Bronze table metadata
+existing_tables = {
+    row["table_name"]: row
+    for row in spark.sql(f"""
+        SELECT
+            TABLE_NAME AS table_name,
+            TABLE_TYPE AS table_type,
+            DATA_SOURCE_FORMAT AS data_format,
+            STORAGE_PATH AS storage_path
+        FROM `{catalog}`.information_schema.tables
+        WHERE TABLE_SCHEMA = 'bronze'
+    """).collect()
+}
+
+
+# Check whether Bronze ingestion is required
 def bronze_ingestion_required(source_name):
-    return bronze_files[source_name] not in existing_files
+
+    source_directory = f"{bronze_adls_path}/{source_name}"
+    table_name = bronze_tables[source_name]
+
+    # Create the source-specific ADLS directory if required.
+    dbutils.fs.mkdirs(source_directory)
+
+    # Retrieve physically ingested CSV files.
+    existing_files = {
+        file.name
+        for file in dbutils.fs.ls(source_directory)
+        if file.isFile()
+    }
+
+    # Check whether the expected external table exists.
+    table_details = existing_tables.get(table_name)
+
+    if table_details is not None:
+
+        if (
+            table_details["table_type"] != "EXTERNAL"
+            or table_details["data_format"] != "CSV"
+        ):
+            raise ValueError(
+                f"Bronze table {table_name} must be an External CSV table"
+            )
+
+        if (
+            not table_details["storage_path"]
+            or table_details["storage_path"].rstrip("/") != source_directory
+        ):
+            raise ValueError(
+                f"Invalid storage location for Bronze table {table_name}"
+            )
+
+    # Ingestion is required if the CSV file or table is missing.
+    return (
+        bronze_files[source_name] not in existing_files
+        or table_details is None
+    )
 
 
 # Publish individual ingestion flags
@@ -147,9 +185,11 @@ ingestion_flags = {}
 
 for source_name, result in results.items():
 
+    bronze_required = bronze_ingestion_required(source_name)
+
     ingestion_required = (
         result["changed"]
-        or bronze_ingestion_required(source_name)
+        or bronze_required
     )
 
     ingestion_flags[source_name] = ingestion_required
