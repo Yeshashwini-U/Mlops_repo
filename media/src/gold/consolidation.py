@@ -1,21 +1,37 @@
-"""Consolidate weekly Gold media spend across all six platforms.
+"""
+PURPOSE:
+    Consolidate complete fiscal-week spend from all six media platforms
+    into a common Gold Delta table for store-level spend allocation.
 
-Purpose
-    Publish one weekly media spend table for downstream processing.
+INPUTS:
+    1. Platform weekly Gold tables: Meta, Pinterest, Google Ads,
+       Flyers, Radio and TV.
+    2. Reference fiscal calendar: reference.fiscal_calendar.
+    3. Existing monthly incremental ingestion tracker.
 
-Input
-    The weekly Gold tables for Meta, Pinterest, Google Ads, Flyers, Radio,
-    and TV in the configured Databricks catalog and Gold schema.
+OUTPUT:
+    <catalog>.<gold_schema>.media_weekly_spend
 
-Output
-    The media_weekly_spend Gold Delta table with a media_platform column
-    and the weekly spend fields from each platform.
+PROCESSING LOGIC:
+    1. Use the fiscal calendar and tracker to identify affected weeks
+       for which all six platforms have completed weekly Gold processing.
+    2. Read only the selected weeks from each platform's Gold table.
+    3. Add the media_platform column and combine the records using unionByName.
+    4. Selectively replace affected weeks in the consolidated Delta table,
+       preserving all unaffected historical records.
+    5. Skip consolidation when no complete affected weeks are available.
 
-Operations
-    1. Read the weekly Gold table for each platform.
-    2. Tag each row with its source platform and select the shared columns.
-    3. Combine the six tables, overwrite the consolidated table, and report
-       the saved row count.
+INCREMENTAL STATE:
+    Keep batches in WEEKLY_READY until spend allocation and CSV publication
+    succeed. This preserves the processing scope for downstream retries.
+
+LOGGING AND AUDITING:
+    Log the selected weeks, source tables, target writes and errors.
+    Record the final SUCCESS or FAILED outcome and written row count
+    in the configured pipeline audit table.
+
+DOWNSTREAM:
+    The consolidated Gold table is consumed by spend_allocation.py.
 """
 
 import argparse
@@ -24,6 +40,16 @@ from functools import reduce
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 
+from media.src.gold.weekly_aggregation import (
+    SOURCE_IDS, GOLD_READY, identify_complete_weeks, replace_weekly_rows,
+)
+from utils.audit import write_audit
+from utils.logger import get_logger
+
+
+PIPELINE = "media"
+LAYER = "gold"
+TASK = "consolidate_weekly_spend"
 
 WEEKLY_TABLES = (
     ("Meta", "meta_weekly_spend"),
@@ -35,82 +61,92 @@ WEEKLY_TABLES = (
 )
 
 WEEKLY_COLUMNS = (
-    "fiscal_year",
-    "fiscal_week",
-    "week_start",
-    "week_end",
-    "banner",
-    "province",
-    "weekly_spend_cad",
-    "campaign_id",
+    "fiscal_year", "fiscal_week", "week_start", "week_end",
+    "banner", "province", "weekly_spend_cad", "campaign_id",
 )
 
 
-def consolidate_weekly_spend(
-    spark: SparkSession,
-    catalog: str,
-    gold_schema: str,
-) -> DataFrame:
-    """Combine the weekly tables while preserving each platform's rows."""
+def consolidate_weekly_spend(spark: SparkSession, catalog: str,
+                             gold_schema: str, weeks, logger) -> DataFrame:
+    """Combine affected complete weeks while retaining platform labels."""
 
     qualified_schema = f"{catalog}.{gold_schema}"
 
-    # Read each weekly table and label its rows with the source platform.
-    platform_outputs = [
-        spark.table(f"{qualified_schema}.{table_name}").select(
-            F.lit(platform).alias("media_platform"),
-            *WEEKLY_COLUMNS,
-        )
-        for platform, table_name in WEEKLY_TABLES
-    ]
+    # Read affected weeks from each platform.
+    platform_outputs = []
 
-    # Align columns by name and preserve all upstream row occurrences.
+    for platform, table_name in WEEKLY_TABLES:
+        table = f"{qualified_schema}.{table_name}"
+        logger.info("Reading %s weekly spend from %s", platform, table)
+
+        platform_outputs.append(
+            spark.table(table)
+            .filter(F.col("week_start").isin(*weeks))
+            .select(F.lit(platform).alias("media_platform"), *WEEKLY_COLUMNS)
+        )
+
     return reduce(DataFrame.unionByName, platform_outputs)
 
 
-def main() -> None:
-    """Run consolidation using parameters supplied by the Databricks job."""
-
-    parser = argparse.ArgumentParser(
-        description="Consolidate weekly Media Gold spend."
-    )
-
-    parser.add_argument(
-        "--catalog",
-        required=True,
-        help="Catalog containing the platform and consolidated Gold tables.",
-    )
-
-    parser.add_argument(
-        "--gold-schema",
-        required=True,
-        help="Schema containing the Media Gold tables.",
-    )
-
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--catalog", required=True)
+    parser.add_argument("--gold-schema", required=True)
+    parser.add_argument("--calendar-table", default="test_geo.reference.fiscal_calendar")
+    parser.add_argument("--state-table", required=True)
+    parser.add_argument("--audit-table")
     args = parser.parse_args()
 
-    spark = SparkSession.builder.appName(
-        "Consolidate weekly media spend"
-    ).getOrCreate()
-
-    output_table = (
-        f"{args.catalog}.{args.gold_schema}.media_weekly_spend"
-    )
+    logger = get_logger(PIPELINE, LAYER, TASK)
+    spark = SparkSession.builder.appName("Consolidate weekly media spend").getOrCreate()
+    output_table = f"{args.catalog}.{args.gold_schema}.media_weekly_spend"
 
     try:
-        consolidated = consolidate_weekly_spend(
-            spark,
-            args.catalog,
-            args.gold_schema,
+        logger.info("Starting incremental consolidation into %s", output_table)
+
+        # Identify complete weeks ready across all six platforms.
+        weeks = identify_complete_weeks(
+            spark, args.calendar_table, args.state_table, SOURCE_IDS,
+            GOLD_READY, "WEEKLY_READY",
         )
 
-        consolidated.write.format("delta").mode("overwrite").saveAsTable(
-            output_table
-        )
+        logger.info("Complete affected weeks (%s): %s", len(weeks), weeks)
 
-        row_count = spark.table(output_table).count()
+        row_count = 0
 
-        print(f"Saved {row_count:,} rows to {output_table}")
+        if weeks:
+            consolidated = consolidate_weekly_spend(
+                spark, args.catalog, args.gold_schema, weeks, logger
+            )
+
+            # Replace affected weeks without overwriting historical records.
+            logger.info("Writing affected fiscal weeks to %s", output_table)
+            row_count = replace_weekly_rows(spark, consolidated, output_table, weeks)
+
+            message = f"Consolidated {row_count:,} rows across {len(weeks)} affected weeks"
+        else:
+            message = "No affected complete weeks; consolidation skipped"
+
+        logger.info(message)
+
+        # Record the final consolidation outcome.
+        if args.audit_table:
+            write_audit(spark, args.audit_table, PIPELINE, LAYER, TASK,
+                        "SUCCESS", row_count, message)
+
+        # WEEKLY_READY remains until allocation and CSV publication finish.
+
+    except Exception as error:
+        logger.exception("Consolidation failed")
+
+        if args.audit_table:
+            try:
+                write_audit(spark, args.audit_table, PIPELINE, LAYER, TASK,
+                            "FAILED", 0, str(error))
+            except Exception:
+                logger.exception("Could not write failure audit")
+
+        raise
 
     finally:
         spark.stop()

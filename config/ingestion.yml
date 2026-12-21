@@ -1,0 +1,86 @@
+# Monthly delivery contract: one complete calendar-month CSV
+# per source, identified using a YYYY_MM batch key.
+
+sources:
+  meta:
+    enabled: true
+    source_folder: meta
+    bronze_folder: meta
+    bronze_table: meta_raw
+    file_pattern: 'Meta_(?P<batch>[0-9]{4}_(?:0[1-9]|1[0-2]))\.csv'
+    destination_filename: 'Meta_{batch}.csv'
+    batch_type: monthly
+    ingestion_mode: incremental
+
+  google_ads:
+    enabled: true
+    source_folder: 'google ads'
+    bronze_folder: google_ads
+    bronze_table: google_ads_raw
+    file_pattern: 'Google_ads_(?P<batch>[0-9]{4}_(?:0[1-9]|1[0-2]))\.csv'
+    destination_filename: 'Google_ads_{batch}.csv'
+    batch_type: monthly
+    ingestion_mode: incremental
+
+  pinterest:
+    enabled: true
+    source_folder: pintrest
+    bronze_folder: pintrest
+    bronze_table: pintrest_raw
+    file_pattern: 'Pintrest_(?P<batch>[0-9]{4}_(?:0[1-9]|1[0-2]))\.csv'
+    destination_filename: 'Pintrest_{batch}.csv'
+    batch_type: monthly
+    ingestion_mode: incremental
+
+  flyers:
+    enabled: true
+    source_folder: flyers
+    bronze_folder: flyers
+    bronze_table: flyers_raw
+    file_pattern: 'Flyers_(?P<batch>[0-9]{4}_(?:0[1-9]|1[0-2]))\.csv'
+    destination_filename: 'Flyers_{batch}.csv'
+    batch_type: monthly
+    ingestion_mode: incremental
+
+  radio:
+    enabled: true
+    source_folder: radio
+    bronze_folder: radio
+    bronze_table: radio_raw
+    file_pattern: 'Radio_(?P<batch>[0-9]{4}_(?:0[1-9]|1[0-2]))\.csv'
+    destination_filename: 'Radio_{batch}.csv'
+    batch_type: monthly
+    ingestion_mode: incremental
+
+  tv:
+    enabled: true
+    source_folder: television
+    bronze_folder: tv
+    bronze_table: tv_raw
+    file_pattern: 'TV_(?P<batch>[0-9]{4}_(?:0[1-9]|1[0-2]))\.csv'
+    destination_filename: 'TV_{batch}.csv'
+    batch_type: monthly
+    ingestion_mode: incremental
+
+csv_options:
+  header: 'true'
+  inferSchema: 'false'
+  encoding: 'windows-1252'
+  escape: '"'
+  mode: FAILFAST
+  enforceSchema: 'false'
+  pathGlobFilter: '*.csv'
+  # Inclusive fiscal year boundaries for Silver date standardization.
+fiscal_calendar:
+  years:
+    - fiscal_year: 2024
+      start_date: "2023-05-07"
+      end_date: "2024-05-04"
+
+    - fiscal_year: 2025
+      start_date: "2024-05-05"
+      end_date: "2025-05-03"
+
+    - fiscal_year: 2026
+      start_date: "2025-05-04"
+      end_date: "2026-05-02"
