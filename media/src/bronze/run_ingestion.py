@@ -16,6 +16,7 @@ from media.src.bronze.file_handler import (
     discover_files,
     file_info,
     join_path,
+    list_source_files,
     register_external_csv,
     validate_destination_directory,
     verified_copy,
@@ -192,7 +193,7 @@ def _process_source(spark, fs, args, hash_file, logger):
 
     # Identify all available monthly CSV files.
     files = discover_files(
-        fs.ls(source_dir),
+        list_source_files(fs, source_dir),
         config["file_pattern"],
     )
 
@@ -553,7 +554,7 @@ def run_ingestion(
             except Exception:
 
                 logger.exception(
-                    "Could not write failure audit"
+                    "Could not record failure audit"
                 )
 
         raise
@@ -585,6 +586,7 @@ def main():
 
     finally:
         spark.stop()
+
 
 if __name__ == "__main__":
     main()

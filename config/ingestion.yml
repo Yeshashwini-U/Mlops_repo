@@ -70,17 +70,3 @@ csv_options:
   mode: FAILFAST
   enforceSchema: 'false'
   pathGlobFilter: '*.csv'
-  # Inclusive fiscal year boundaries for Silver date standardization.
-fiscal_calendar:
-  years:
-    - fiscal_year: 2024
-      start_date: "2023-05-07"
-      end_date: "2024-05-04"
-
-    - fiscal_year: 2025
-      start_date: "2024-05-05"
-      end_date: "2025-05-03"
-
-    - fiscal_year: 2026
-      start_date: "2025-05-04"
-      end_date: "2026-05-02"

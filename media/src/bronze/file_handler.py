@@ -28,6 +28,15 @@ def join_path(root: str, name: str) -> str:
     return f"{root.rstrip('/')}/{name.lstrip('/')}"
 
 
+def list_source_files(fs, directory: str):
+    """List source files in the directory and its subfolders."""
+    for entry in fs.ls(directory):
+        if entry.isDir():
+            yield from list_source_files(fs, entry.path)
+        else:
+            yield entry
+
+
 def discover_files(entries, pattern: str) -> dict[str, SourceFile]:
     """Identify one valid CSV file per configured ingestion batch."""
 
