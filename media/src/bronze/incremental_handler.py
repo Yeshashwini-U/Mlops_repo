@@ -23,35 +23,16 @@ class BatchState:
     processing_status: str
 
 
-def decide_action(
-    previous: BatchState | None,
-    checksum: str,
-    destination_verified: bool,
-    source_file: str,
-    bronze_file: str,
-) -> str:
-    """Determine whether a file needs Bronze ingestion."""
+def decide_action(previous: BatchState | None) -> str:
+    """Identify new or incomplete monthly batches."""
 
     if previous is None:
         return "INGEST_NEW"
 
-    if previous.checksum != checksum:
-        return "REPROCESS_CHANGED"
-
-    if (
-        previous.source_file != source_file
-        or previous.bronze_file != bronze_file
-    ):
-        return "REPROCESS_PATH_CHANGED"
-
     if previous.bronze_status != "SUCCESS":
         return "RETRY_INCOMPLETE"
 
-    if not destination_verified:
-        return "RECOVER_DESTINATION"
-
     return "SKIP"
-
 
 def create_state_table(spark, table: str):
     """Create the ingestion state table if it does not exist."""

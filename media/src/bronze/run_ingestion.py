@@ -253,14 +253,13 @@ def _process_source(spark, fs, args, hash_file, logger):
             state.bronze_status != "SUCCESS"
             or state.bronze_file != destination
             or file_info(fs, destination) is None
-            or hash_file(destination) != state.checksum
         ):
             raise FileNotFoundError(
                 f"Required recovery input missing for batch {batch}"
             )
 
         logger.info(
-            "Retaining verified historical batch %s",
+            "Retaining historical batch %s",
             batch,
         )
 
@@ -288,44 +287,16 @@ def _process_source(spark, fs, args, hash_file, logger):
 
         try:
 
-            # Calculate the checksum of the incoming monthly file.
-            checksum = hash_file(source.path)
-
             old = previous.get(batch)
 
-            state_args = (
-                spark,
-                args.state_table,
-                args.source,
-                batch,
-                source.path,
-                destination,
-                checksum,
-            )
+            action = decide_action(old)
 
-            action = decide_action(
-                old,
-                checksum,
-                False,
-                source.path,
-                destination,
-            )
-
-            # Reuse previous Bronze content only if it is verified.
-            if (
-                action == "RECOVER_DESTINATION"
-                and file_info(fs, destination) is not None
+            # Recover a missing or moved Bronze destination.
+            if action == "SKIP" and (
+                old.bronze_file != destination
+                or file_info(fs, destination) is None
             ):
-
-                verified = hash_file(destination) == checksum
-
-                action = decide_action(
-                    old,
-                    checksum,
-                    verified,
-                    source.path,
-                    destination,
-                )
+                action = "RECOVER_DESTINATION"
 
             logger.info(
                 "Batch %s: %s",
@@ -336,6 +307,19 @@ def _process_source(spark, fs, args, hash_file, logger):
             if action == "SKIP":
                 counts["skipped"] += 1
                 continue
+
+            # Calculate checksum only for files requiring ingestion.
+            checksum = hash_file(source.path)
+
+            state_args = (
+                spark,
+                args.state_table,
+                args.source,
+                batch,
+                source.path,
+                destination,
+                checksum,
+            )
 
             counts["planned"] += 1
 
