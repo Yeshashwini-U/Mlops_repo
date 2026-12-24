@@ -1,4 +1,8 @@
-"""Publish complete fiscal weeks from monthly Silver batches."""
+"""Publish complete fiscal weeks from monthly Silver batches.
+
+Write platform weekly spend as external Delta tables at the configured
+Gold ADLS root, replacing only eligible affected weeks.
+"""
 
 import argparse
 from datetime import timedelta
@@ -172,18 +176,50 @@ def replace_weekly_rows(
     df,
     table,
     weeks,
+    gold_delta_path,
 ):
-    """Replace only affected fiscal weeks."""
+    """Write external Gold Delta data, replacing only affected weeks.
+
+    A None week scope is used only for an explicitly requested full reallocation.
+    """
+
+    table_name = table.rsplit(".", 1)[-1]
+    path = f"{gold_delta_path.rstrip('/')}/{table_name}"
+
+    exists = spark.catalog.tableExists(table)
+
+    if exists:
+
+        # Do not overwrite managed tables or tables registered at another location.
+        if spark.catalog.getTable(table).tableType.upper() != "EXTERNAL":
+            raise ValueError(
+                f"{table} is not an external table. Use a new target."
+            )
+
+        location = DeltaTable.forName(
+            spark, table
+        ).detail().first()["location"]
+
+        if location.rstrip("/") != path.rstrip("/"):
+            raise ValueError(
+                f"External Gold table location does not match: {table}"
+            )
 
     row_count = df.count()
 
-    if not spark.catalog.tableExists(table):
+    writer = (
+        df.write.format("delta")
+        .option("path", path)
+    )
 
-        (
-            df.write.format("delta")
-            .mode("errorifexists")
-            .saveAsTable(table)
-        )
+    if not exists:
+
+        writer.mode("errorifexists").saveAsTable(table)
+
+    elif weeks is None:
+
+        # Full reallocation keeps the same registered external location.
+        writer.mode("overwrite").saveAsTable(table)
 
     elif not row_count:
 
@@ -199,8 +235,7 @@ def replace_weekly_rows(
         )
 
         (
-            df.write.format("delta")
-            .mode("overwrite")
+            writer.mode("overwrite")
             .option(
                 "replaceWhere",
                 f"week_start IN ({dates})",
@@ -414,6 +449,7 @@ def run_incremental_gold(
             weekly,
             args.gold_table,
             weeks,
+            args.gold_delta_path,
         )
 
         saved = (
@@ -482,6 +518,11 @@ def main():
     )
 
     parser.add_argument(
+        "--gold-delta-path",
+        required=True,
+    )
+
+    parser.add_argument(
         "--calendar-table",
         default="test_geo.reference.fiscal_calendar",
     )
@@ -516,6 +557,11 @@ def main():
         logger.info(
             "Starting monthly incremental Gold for %s",
             args.source,
+        )
+
+        logger.info(
+            "External Gold Delta root: %s",
+            args.gold_delta_path,
         )
 
         row_count = run_incremental_gold(
