@@ -219,3 +219,12 @@ fiscal_calendar:
     - fiscal_year: 2025
       start_date: "2024-05-05"
       end_date: "2025-05-03"
+      # Gold star schema platform classifications.
+gold_modeling:
+  platform_categories:
+    Meta: Digital
+    Pinterest: Digital
+    Google Ads: Digital
+    Flyers: Traditional
+    Radio: Traditional
+    TV: Traditional
