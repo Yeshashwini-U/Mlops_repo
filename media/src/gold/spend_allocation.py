@@ -455,51 +455,30 @@ def populate_dimensions(
         logger,
     )
 
-    # DIM_CAMPAIGN
+        # DIM_CAMPAIGN
     names = spark.table(args.campaign_table).select(
         F.trim("campaign_id").alias("source_campaign_id"),
         F.trim("campaign_name").alias("campaign_name"),
     ).distinct()
 
-    # Explode only campaign IDs for the dimension.
-    # Spend is not included in this transformation.
+    # Extract individual campaign IDs without modifying spend.
     campaigns = (
         allocated.select(
-            F.col("media_platform").alias("platform_name"),
-            F.explode(campaign_id_array()).alias("source_campaign_id"),
+            F.explode(campaign_id_array()).alias("source_campaign_id")
         )
         .distinct()
-        .join(
-            dim_platform.select("platform_name", "platform_id_SK"),
-            "platform_name",
-            "left",
-        )
-        .join(
-            names,
-            "source_campaign_id",
-            "left",
-        )
-        .select(
-            "source_campaign_id",
-            F.col("platform_id_SK").alias("platform_id_FK"),
-            "campaign_name",
-        )
+        .join(names, "source_campaign_id", "left")
     )
 
-    if campaigns.filter(
-        F.col("platform_id_FK").isNull()
-        | F.col("campaign_name").isNull()
-    ).take(1):
-        raise ValueError(
-            "Campaign or platform is missing from reference data"
-        )
+    if campaigns.filter(F.col("campaign_name").isNull()).take(1):
+        raise ValueError("Campaign is missing from reference data")
 
     upsert_dimension(
         spark,
         campaigns,
         f"{schema}.dim_campaign",
         root,
-        ("platform_id_FK", "source_campaign_id"),
+        ("source_campaign_id",),
         "campaign_id_SK",
         logger,
     )
