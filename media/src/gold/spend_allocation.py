@@ -52,6 +52,7 @@ import yaml
 from delta.tables import DeltaTable
 from pyspark.sql import DataFrame, SparkSession, Window
 from pyspark.sql import functions as F
+from media.src.silver.common.column_standardization import MEDIA_CONFIG
 
 from media.src.gold.weekly_aggregation import (
     SOURCE_IDS,
@@ -88,12 +89,6 @@ FACT_KEYS = (
     "store_id_FK",
     "week_id_FK",
     "platform_id_FK",
-)
-
-MEDIA_CONFIG = (
-    Path(__file__).resolve().parents[3]
-    / "config"
-    / "media.yml"
 )
 
 

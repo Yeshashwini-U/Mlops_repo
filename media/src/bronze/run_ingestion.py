@@ -8,6 +8,7 @@ import argparse
 import re
 from pathlib import Path
 from urllib.parse import urlparse
+from media.src.bronze import file_handler
 
 import yaml
 
@@ -35,11 +36,10 @@ from utils.logger import get_logger
 
 
 DEFAULT_CONFIG = (
-    Path(__file__).resolve().parents[3]
+    Path(file_handler.__file__).resolve().parents[3]
     / "config"
     / "ingestion.yml"
 )
-
 
 def load_config(path: Path, source_id: str):
     """Load the selected media source configuration."""
