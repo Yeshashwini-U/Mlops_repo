@@ -233,7 +233,7 @@ def ensure_delta_table(spark, table, root, schema_df):
             schema_df.limit(0)
             .write.format("delta")
             .option("path", path)
-            .mode("errorifexists")
+            .mode("append")
             .saveAsTable(table)
         )
 

@@ -126,7 +126,7 @@ def write_month(
 
         writer = (
             df.write.format("delta")
-            .mode("errorifexists")
+            .mode("append")
             .option("path", path)
         )
 

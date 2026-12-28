@@ -214,7 +214,7 @@ def replace_weekly_rows(
 
     if not exists:
 
-        writer.mode("errorifexists").saveAsTable(table)
+        writer.mode("append").saveAsTable(table)
 
     elif weeks is None:
 
