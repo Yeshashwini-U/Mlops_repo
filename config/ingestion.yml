@@ -1,5 +1,7 @@
 # Monthly delivery contract: one complete calendar-month CSV
 # per source, identified using a YYYY_MM batch key.
+# CSV files that do not match file_pattern take their batch key
+# from the dates inside the file.
 
 sources:
   meta:

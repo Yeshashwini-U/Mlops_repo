@@ -15,6 +15,7 @@ from media.src.bronze.file_handler import (
     destination_for,
     discover_files,
     file_info,
+    infer_batch_from_content,
     join_path,
     list_source_files,
     register_external_csv,
@@ -191,10 +192,16 @@ def _process_source(spark, fs, args, hash_file, logger):
         args.source,
     )
 
-    # Identify all available monthly CSV files.
+    # Identify all available monthly CSV files. Files outside the naming
+    # pattern take their batch from the dates they contain.
     files = discover_files(
         list_source_files(fs, source_dir),
         config["file_pattern"],
+        infer_batch=lambda entry: infer_batch_from_content(
+            spark,
+            args.source,
+            entry.path,
+        ),
     )
 
     # Prevent annual and monthly batch keys from being mixed.
@@ -305,11 +312,28 @@ def _process_source(spark, fs, args, hash_file, logger):
             )
 
             if action == "SKIP":
+                if old.source_file != source.path:
+                    logger.warning(
+                        "Batch %s was already ingested from %s; skipping %s",
+                        batch,
+                        old.source_file,
+                        source.path,
+                    )
                 counts["skipped"] += 1
                 continue
 
             # Calculate checksum only for files requiring ingestion.
             checksum = hash_file(source.path)
+
+            # Confirm an inferred batch still matches the hashed contents.
+            if source.inferred and (
+                infer_batch_from_content(spark, args.source, source.path)
+                != batch
+                or hash_file(source.path) != checksum
+            ):
+                raise ValueError(
+                    f"Source file changed after batch inference: {source.name}"
+                )
 
             state_args = (
                 spark,

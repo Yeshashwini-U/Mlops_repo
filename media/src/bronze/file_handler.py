@@ -20,6 +20,7 @@ class SourceFile:
     path: str
     name: str
     size: int
+    inferred: bool = False
 
 
 def join_path(root: str, name: str) -> str:
@@ -37,8 +38,138 @@ def list_source_files(fs, directory: str):
             yield entry
 
 
-def discover_files(entries, pattern: str) -> dict[str, SourceFile]:
-    """Identify one valid CSV file per configured ingestion batch."""
+def validate_readable_path(path: str) -> None:
+    """Reject paths that Spark would treat as globs or hidden files."""
+
+    if re.search(r"[\[\]{}*?]", path):
+        raise ValueError(
+            f"Unsupported wildcard characters in source path: {path}"
+        )
+
+    name = re.split(r"[/\\]", path)[-1]
+
+    if name.startswith(("_", ".")):
+        raise ValueError(
+            f"Spark cannot read hidden source files: {path}"
+        )
+
+
+def infer_batch_from_content(
+    spark,
+    source_id: str,
+    path: str,
+) -> str:
+    """Derive the YYYY_MM batch key from the dates inside a media CSV."""
+
+    from importlib import import_module
+
+    from pyspark.sql import functions as F
+
+    from media.src.silver.common.column_standardization import (
+        standardize_columns,
+    )
+    from media.src.silver.common.common_cleaning import (
+        clean_common_fields,
+        read_media_csv,
+    )
+    from media.src.silver.common.value_standardization import (
+        standardize_values,
+    )
+
+    if not re.fullmatch(r"[a-z_]+", source_id):
+        raise ValueError(
+            f"Cannot infer batch for source: {source_id}"
+        )
+
+    validate_readable_path(path)
+
+    module_name = f"media.src.silver.media_transformation.{source_id}"
+
+    try:
+        module = import_module(module_name)
+    except ModuleNotFoundError as error:
+        if error.name != module_name:
+            raise
+        raise ValueError(
+            f"Cannot infer batch for source: {source_id}"
+        ) from error
+
+    raw = read_media_csv(
+        spark,
+        path,
+        getattr(module, f"{source_id.upper()}_COLUMNS"),
+        platform=module.PLATFORM,
+    )
+
+    # Reuse the Silver date rules so the inferred month matches Silver.
+    policy = "spark.sql.legacy.timeParserPolicy"
+    previous_policy = spark.conf.get(policy, None)
+    spark.conf.set(policy, "CORRECTED")
+
+    try:
+
+        parsed = standardize_values(
+            standardize_columns(
+                clean_common_fields(raw),
+                module.PLATFORM,
+            )
+        ).select("spend_date", "date_status")
+
+        month = F.date_format("spend_date", "yyyy_MM")
+        valid_month = F.when(F.col("date_status") == "valid", month)
+
+        summary = parsed.agg(
+            F.min(valid_month).alias("first"),
+            F.max(valid_month).alias("last"),
+            F.max(month).alias("parsed"),
+        ).first()
+
+    finally:
+
+        if previous_policy is None:
+            spark.conf.unset(policy)
+        else:
+            spark.conf.set(policy, previous_policy)
+
+    # Only dates Silver accepts can define the batch. An out-of-range month
+    # would otherwise block Silver for every pending batch of this source.
+    first, last = summary["first"], summary["last"]
+
+    if first is None and summary["parsed"] is not None:
+        raise ValueError(
+            "All parseable dates fall outside the configured fiscal years: "
+            f"{path}"
+        )
+
+    if first is None:
+        raise ValueError(
+            f"No parseable dates found to infer the batch: {path}"
+        )
+
+    if first != last:
+        raise ValueError(
+            f"Source file spans multiple months ({first} to {last}): {path}"
+        )
+
+    logger.info(
+        "Inferred batch %s from file contents: %s",
+        first,
+        path,
+    )
+
+    return first
+
+
+def discover_files(
+    entries,
+    pattern: str,
+    infer_batch=None,
+) -> dict[str, SourceFile]:
+    """Identify one valid CSV file per configured ingestion batch.
+
+    When infer_batch is supplied, files that do not follow the naming
+    pattern are assigned the batch derived from their contents.
+    """
 
     compiled = re.compile(pattern, re.IGNORECASE)
     files = {}
@@ -50,16 +181,9 @@ def discover_files(entries, pattern: str) -> dict[str, SourceFile]:
 
         match = compiled.fullmatch(entry.name)
 
-        if match is None:
+        if match is None and infer_batch is None:
             raise ValueError(
                 f"Unexpected source filename: {entry.name}"
-            )
-
-        batch = match.group("batch")
-
-        if batch in files:
-            raise ValueError(
-                f"Multiple source files for batch {batch}"
             )
 
         if entry.size <= 0:
@@ -67,11 +191,23 @@ def discover_files(entries, pattern: str) -> dict[str, SourceFile]:
                 f"Empty source file: {entry.name}"
             )
 
+        if match is None:
+            batch = infer_batch(entry)
+        else:
+            batch = match.group("batch")
+
+        if batch in files:
+            raise ValueError(
+                f"Multiple source files for batch {batch}: "
+                f"{files[batch].path}, {entry.path}"
+            )
+
         files[batch] = SourceFile(
             batch,
             entry.path,
             entry.name,
             entry.size,
+            inferred=match is None,
         )
 
         logger.info(
