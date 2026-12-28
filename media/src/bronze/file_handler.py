@@ -1,7 +1,14 @@
 """
 PURPOSE:
-    Handle media file discovery, Bronze file publication
-    and external CSV table registration.
+    Handle media file discovery, confidence-based batch identification,
+    Bronze file publication and external CSV table registration.
+
+OPERATIONS:
+    1. Discover monthly CSV files from ADLS.
+    2. Identify the dominant month using valid fiscal-range dates.
+    3. Verify filename and content batch agreement.
+    4. Copy and verify selected files.
+    5. Register external Bronze CSV tables.
 """
 
 from dataclasses import dataclass
@@ -31,6 +38,7 @@ def join_path(root: str, name: str) -> str:
 
 def list_source_files(fs, directory: str):
     """List source files in the directory and its subfolders."""
+
     for entry in fs.ls(directory):
         if entry.isDir():
             yield from list_source_files(fs, entry.path)
@@ -54,12 +62,89 @@ def validate_readable_path(path: str) -> None:
         )
 
 
+def select_dominant_batch(
+    summary,
+    path: str,
+    minimum_confidence: float = 0.90,
+) -> str:
+    """Select the dominant eligible month using confidence."""
+
+    if not 0.5 < minimum_confidence <= 1:
+        raise ValueError(
+            "Batch confidence threshold must be above 0.5 and at most 1"
+        )
+
+    total_rows = sum(row["count"] for row in summary)
+
+    # Only valid fiscal-range dates determine the batch.
+    valid = [
+        (row["batch_key"], row["count"])
+        for row in summary
+        if row["date_status"] == "valid"
+        and row["batch_key"] is not None
+    ]
+
+    if not valid:
+
+        if any(
+            row["date_status"] == "out_of_fiscal_range"
+            for row in summary
+        ):
+            raise ValueError(
+                f"All parseable dates fall outside "
+                f"the configured fiscal years: {path}"
+            )
+
+        raise ValueError(
+            f"No parseable dates found to infer the batch: {path}"
+        )
+
+    # Identify the month containing the highest number of valid dates.
+    batch, dominant_rows = max(
+        valid,
+        key=lambda item: item[1],
+    )
+
+    valid_rows = sum(
+        count for _, count in valid
+    )
+
+    confidence = dominant_rows / valid_rows
+
+    logger.info(
+        "Batch candidate=%s | dominant=%s | valid_dates=%s | "
+        "excluded_dates=%s | total_rows=%s | confidence=%.2f%% | "
+        "valid_date_coverage=%.2f%% | file=%s",
+        batch,
+        dominant_rows,
+        valid_rows,
+        total_rows - valid_rows,
+        total_rows,
+        confidence * 100,
+        valid_rows / total_rows * 100,
+        path,
+    )
+
+    # Reject genuinely mixed-month files.
+    if confidence < minimum_confidence:
+
+        raise ValueError(
+            f"Source file spans multiple months "
+            f"without sufficient confidence: "
+            f"{batch}={confidence:.2%}, "
+            f"required={minimum_confidence:.2%}; {path}"
+        )
+
+    return batch
+
+
 def infer_batch_from_content(
     spark,
     source_id: str,
     path: str,
+    minimum_confidence: float = 0.90,
 ) -> str:
-    """Derive the YYYY_MM batch key from the dates inside a media CSV."""
+    """Derive a dominant YYYY_MM batch key from eligible CSV dates."""
 
     from importlib import import_module
 
@@ -68,10 +153,12 @@ def infer_batch_from_content(
     from media.src.silver.common.column_standardization import (
         standardize_columns,
     )
+
     from media.src.silver.common.common_cleaning import (
         clean_common_fields,
         read_media_csv,
     )
+
     from media.src.silver.common.value_standardization import (
         standardize_values,
     )
@@ -83,17 +170,24 @@ def infer_batch_from_content(
 
     validate_readable_path(path)
 
-    module_name = f"media.src.silver.media_transformation.{source_id}"
+    module_name = (
+        f"media.src.silver.media_transformation.{source_id}"
+    )
 
     try:
+
         module = import_module(module_name)
+
     except ModuleNotFoundError as error:
+
         if error.name != module_name:
             raise
+
         raise ValueError(
             f"Cannot infer batch for source: {source_id}"
         ) from error
 
+    # Read the source CSV using its existing platform-specific columns.
     raw = read_media_csv(
         spark,
         path,
@@ -101,9 +195,11 @@ def infer_batch_from_content(
         platform=module.PLATFORM,
     )
 
-    # Reuse the Silver date rules so the inferred month matches Silver.
+    # Reuse Silver date rules for consistent batch identification.
     policy = "spark.sql.legacy.timeParserPolicy"
+
     previous_policy = spark.conf.get(policy, None)
+
     spark.conf.set(policy, "CORRECTED")
 
     try:
@@ -113,16 +209,30 @@ def infer_batch_from_content(
                 clean_common_fields(raw),
                 module.PLATFORM,
             )
-        ).select("spend_date", "date_status")
+        ).select(
+            "spend_date",
+            "date_status",
+        )
 
-        month = F.date_format("spend_date", "yyyy_MM")
-        valid_month = F.when(F.col("date_status") == "valid", month)
+        month = F.date_format(
+            "spend_date",
+            "yyyy_MM",
+        )
 
-        summary = parsed.agg(
-            F.min(valid_month).alias("first"),
-            F.max(valid_month).alias("last"),
-            F.max(month).alias("parsed"),
-        ).first()
+        valid_month = F.when(
+            F.col("date_status") == "valid",
+            month,
+        )
+
+        # Calculate records belonging to each eligible month.
+        summary = (
+            parsed.groupBy(
+                "date_status",
+                valid_month.alias("batch_key"),
+            )
+            .count()
+            .collect()
+        )
 
     finally:
 
@@ -131,33 +241,20 @@ def infer_batch_from_content(
         else:
             spark.conf.set(policy, previous_policy)
 
-    # Only dates Silver accepts can define the batch. An out-of-range month
-    # would otherwise block Silver for every pending batch of this source.
-    first, last = summary["first"], summary["last"]
-
-    if first is None and summary["parsed"] is not None:
-        raise ValueError(
-            "All parseable dates fall outside the configured fiscal years: "
-            f"{path}"
-        )
-
-    if first is None:
-        raise ValueError(
-            f"No parseable dates found to infer the batch: {path}"
-        )
-
-    if first != last:
-        raise ValueError(
-            f"Source file spans multiple months ({first} to {last}): {path}"
-        )
+    # Invalid and out-of-fiscal-range dates do not determine the batch.
+    batch = select_dominant_batch(
+        summary,
+        path,
+        minimum_confidence,
+    )
 
     logger.info(
         "Inferred batch %s from file contents: %s",
-        first,
+        batch,
         path,
     )
 
-    return first
+    return batch
 
 
 def discover_files(
@@ -165,14 +262,13 @@ def discover_files(
     pattern: str,
     infer_batch=None,
 ) -> dict[str, SourceFile]:
-    """Identify one valid CSV per month and verify filename/content agreement.
+    """Identify one valid CSV per month and verify filename/content agreement."""
 
-    A configured filename is the primary batch identifier, but its contents
-    are still checked to prevent a misleading filename from misrouting data.
-    Nonstandard filenames use the content-derived month as a fallback.
-    """
+    compiled = re.compile(
+        pattern,
+        re.IGNORECASE,
+    )
 
-    compiled = re.compile(pattern, re.IGNORECASE)
     files = {}
 
     for entry in entries:
@@ -181,47 +277,64 @@ def discover_files(
             continue
 
         if entry.size <= 0:
-            raise ValueError(f"Empty source file: {entry.name}")
+            raise ValueError(
+                f"Empty source file: {entry.name}"
+            )
 
         match = compiled.fullmatch(entry.name)
-        filename_batch = match.group("batch") if match else None
+
+        filename_batch = (
+            match.group("batch") if match else None
+        )
 
         if filename_batch is not None and not re.fullmatch(
-            r"[0-9]{4}_(?:0[1-9]|1[0-2])", filename_batch
+            r"[0-9]{4}_(?:0[1-9]|1[0-2])",
+            filename_batch,
         ):
             raise ValueError(
-                f"Invalid reporting month in filename {entry.name}: "
-                f"{filename_batch}"
+                f"Invalid reporting month in filename "
+                f"{entry.name}: {filename_batch}"
             )
 
         if infer_batch is None:
+
             if filename_batch is None:
                 raise ValueError(
                     f"Unexpected source filename: {entry.name}"
                 )
-            # Kept for callers that only need filename discovery. The
-            # production ingestion runner always supplies content validation.
+
             batch = filename_batch
+
         else:
+
             content_batch = infer_batch(entry)
 
-            if not isinstance(content_batch, str) or not re.fullmatch(
-                r"[0-9]{4}_(?:0[1-9]|1[0-2])", content_batch
+            if not isinstance(
+                content_batch,
+                str,
+            ) or not re.fullmatch(
+                r"[0-9]{4}_(?:0[1-9]|1[0-2])",
+                content_batch,
             ):
                 raise ValueError(
-                    f"Invalid reporting month inferred from {entry.name}: "
-                    f"{content_batch!r}"
+                    f"Invalid reporting month inferred "
+                    f"from {entry.name}: {content_batch!r}"
                 )
 
-            if filename_batch is not None and filename_batch != content_batch:
+            # Prevent a misleading filename from misrouting data.
+            if (
+                filename_batch is not None
+                and filename_batch != content_batch
+            ):
                 raise ValueError(
                     f"Filename/content batch mismatch for {entry.name}: "
-                    f"filename says {filename_batch}, content says "
-                    f"{content_batch}"
+                    f"filename says {filename_batch}, "
+                    f"content says {content_batch}"
                 )
 
             batch = filename_batch or content_batch
 
+        # Retain the one-file-per-source-per-month contract.
         if batch in files:
             raise ValueError(
                 f"Multiple source files for batch {batch}: "
@@ -229,6 +342,7 @@ def discover_files(
             )
 
         inferred = filename_batch is None
+
         files[batch] = SourceFile(
             batch=batch,
             path=entry.path,
@@ -256,9 +370,11 @@ def list_entries(fs, directory: str):
     """Return an empty list only when the directory does not exist."""
 
     try:
+
         return fs.ls(directory)
 
     except FileNotFoundError:
+
         return []
 
     except Exception as error:
@@ -301,12 +417,18 @@ def destination_for(
         batch=batch
     )
 
-    if not re.fullmatch(r"[A-Za-z0-9_-]+\.csv", filename):
+    if not re.fullmatch(
+        r"[A-Za-z0-9_-]+\.csv",
+        filename,
+    ):
         raise ValueError(
             f"Invalid destination filename: {filename}"
         )
 
-    return join_path(bronze_directory, filename)
+    return join_path(
+        bronze_directory,
+        filename,
+    )
 
 
 def validate_destination_directory(
@@ -370,19 +492,32 @@ def verified_copy(
 
     token = uuid4().hex
 
-    temp = join_path(staging, f"{token}.tmp")
-    backup = join_path(staging, f"{token}.backup")
+    temp = join_path(
+        staging,
+        f"{token}.tmp",
+    )
+
+    backup = join_path(
+        staging,
+        f"{token}.backup",
+    )
 
     fs.mkdirs(destination.rsplit("/", 1)[0])
     fs.mkdirs(staging)
 
-    existing = file_info(fs, destination)
+    existing = file_info(
+        fs,
+        destination,
+    )
 
     backup_ready = False
     replacement_started = False
     published = False
 
-    logger.info("Starting Bronze copy: %s", source.name)
+    logger.info(
+        "Starting Bronze copy: %s",
+        source.name,
+    )
 
     try:
 
@@ -555,7 +690,11 @@ def register_external_csv(
         LOCATION '{escaped_directory}'
     """)
 
-    verify_external_csv(spark, table, directory)
+    verify_external_csv(
+        spark,
+        table,
+        directory,
+    )
 
 
 def verify_external_csv(

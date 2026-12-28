@@ -1,26 +1,26 @@
 """
 PURPOSE:
     Run monthly incremental Silver processing for any of the six media
-    platforms using its existing platform-specific cleaning function.
+    platforms using their existing cleaning functions.
 
 INPUTS:
-    1. Monthly incremental ingestion tracker and Bronze CSV file paths.
+    1. Monthly incremental ingestion tracker and Bronze CSV files.
     2. Campaign master and province-banner reference tables.
-    3. Fiscal calendar, existing cleaning functions and media.yml rules.
+    3. Fiscal calendar and media.yml standardization rules.
 
 OUTPUTS:
-    1. External Silver Delta table at the configured ADLS path.
-    2. External quarantine Delta table at a separate ADLS path.
+    1. External Silver Delta table.
+    2. External quarantine Delta table.
 
 OPERATIONS:
-    1. Select newly ingested or changed monthly batches from the tracker.
-    2. Read the tracked Bronze CSV and reuse platform cleaning functions.
-    3. Retain the source batch key on valid and quarantined records.
-    4. Replace only the affected month in both external Delta tables.
+    1. Identify successfully ingested batches awaiting Silver processing.
+    2. Read the corresponding Bronze file.
+    3. Pass the expected batch month into shared cleaning and quarantine.
+    4. Replace only the affected monthly records.
     5. Mark the batch SILVER_READY after both writes succeed.
     6. Log processing stages and audit the final task outcome.
 
-The existing six cleaning modules are not modified by this runner.
+The six existing platform-specific transformation files remain unchanged.
 """
 
 import argparse
@@ -34,6 +34,7 @@ from pyspark.sql import functions as F
 
 from media.src.silver.common.common_cleaning import read_media_csv
 from media.src.silver.common.column_standardization import MEDIA_CONFIG
+
 from utils.audit import write_audit
 from utils.logger import get_logger
 
@@ -51,7 +52,11 @@ SOURCE_IDS = (
 )
 
 
-def read_pending_batches(spark, state_table, source):
+def read_pending_batches(
+    spark,
+    state_table,
+    source,
+):
     """Select successfully ingested batches awaiting Silver processing."""
 
     return (
@@ -61,14 +66,22 @@ def read_pending_batches(spark, state_table, source):
             & (F.col("bronze_status") == "SUCCESS")
             & (F.col("processing_status") == "PENDING")
         )
-        .select("batch_key", "bronze_file", "checksum")
+        .select(
+            "batch_key",
+            "bronze_file",
+            "checksum",
+        )
         .orderBy("batch_key")
         .collect()
     )
 
 
-def check_external_target(spark, table, path):
-    """Protect existing managed or annual tables from accidental replacement."""
+def check_external_target(
+    spark,
+    table,
+    path,
+):
+    """Protect existing managed or annual tables from replacement."""
 
     if spark.catalog.tableExists(table):
 
@@ -76,10 +89,14 @@ def check_external_target(spark, table, path):
 
         if metadata.tableType.upper() != "EXTERNAL":
             raise ValueError(
-                f"{table} is not an external table. Use a new external target."
+                f"{table} is not an external table. "
+                "Use a new external target."
             )
 
-        detail = DeltaTable.forName(spark, table).detail().first()
+        detail = DeltaTable.forName(
+            spark,
+            table,
+        ).detail().first()
 
         if detail["location"].rstrip("/") != path.rstrip("/"):
             raise ValueError(
@@ -88,16 +105,23 @@ def check_external_target(spark, table, path):
 
         if "source_batch_key" not in spark.table(table).columns:
             raise ValueError(
-                f"{table} requires monthly migration. Use a new external target."
+                f"{table} requires monthly migration. "
+                "Use a new external target."
             )
 
 
 def write_month(
-    spark, df, table, path, batch, row_count, partition=False
+    spark,
+    df,
+    table,
+    path,
+    batch,
+    row_count,
+    partition=False,
 ):
-    """Create an external Delta table or replace only one monthly batch."""
+    """Create an external Delta table or replace one monthly batch."""
 
-    # Create the external Delta table during the initial execution.
+    # Create the external table during the initial execution.
     if not spark.catalog.tableExists(table):
 
         writer = (
@@ -111,25 +135,36 @@ def write_month(
 
         writer.saveAsTable(table)
 
-    # Replace only the affected month without disturbing historical data.
+    # Replace only the affected month.
     elif row_count:
 
         (
             df.write.format("delta")
             .mode("overwrite")
-            .option("replaceWhere", f"source_batch_key = '{batch}'")
+            .option(
+                "replaceWhere",
+                f"source_batch_key = '{batch}'",
+            )
             .saveAsTable(table)
         )
 
     # Remove outdated records if a corrected batch contains no rows.
     else:
 
-        DeltaTable.forName(spark, table).delete(
+        DeltaTable.forName(
+            spark,
+            table,
+        ).delete(
             F.col("source_batch_key") == batch
         )
 
 
-def mark_silver_ready(spark, state_table, source, batch):
+def mark_silver_ready(
+    spark,
+    state_table,
+    source,
+    batch,
+):
     """Update the tracker after successfully processing a monthly batch."""
 
     spark.sql(
@@ -152,42 +187,68 @@ def mark_silver_ready(spark, state_table, source, batch):
     )
 
 
-def run_silver(spark, args, logger):
+def run_silver(
+    spark,
+    args,
+    logger,
+):
     """Execute the existing cleaning function for the selected media source."""
 
-    # Dynamically load the corresponding platform transformation module.
+    # Load the corresponding platform transformation.
     module = import_module(
         f"media.src.silver.media_transformation.{args.source}"
     )
 
-    clean = getattr(module, f"clean_{args.source}")
-
-    expected_columns = getattr(
-        module, f"{args.source.upper()}_COLUMNS"
+    clean = getattr(
+        module,
+        f"clean_{args.source}",
     )
 
-    logger.info("Loaded cleaning module for %s", args.source)
+    expected_columns = getattr(
+        module,
+        f"{args.source.upper()}_COLUMNS",
+    )
+
+    logger.info(
+        "Loaded cleaning module for %s",
+        args.source,
+    )
 
     # Identify monthly batches awaiting Silver processing.
     pending = read_pending_batches(
-        spark, args.state_table, args.source
+        spark,
+        args.state_table,
+        args.source,
     )
 
     if not pending:
+
         logger.info(
             "No pending monthly batches; Silver processing skipped"
         )
+
         return 0, 0
 
-    logger.info("Found %s pending monthly batches", len(pending))
+    logger.info(
+        "Found %s pending monthly batches",
+        len(pending),
+    )
 
     # Ensure the existing fiscal configuration covers pending batches.
-    pending_months = [batch.batch_key for batch in pending]
+    pending_months = [
+        batch.batch_key
+        for batch in pending
+    ]
 
     calendar_periods = (
         spark.table(args.calendar_table)
-        .filter(F.col("month_key").isin(*pending_months))
-        .select("month_key", "fiscal_year")
+        .filter(
+            F.col("month_key").isin(*pending_months)
+        )
+        .select(
+            "month_key",
+            "fiscal_year",
+        )
         .distinct()
         .collect()
     )
@@ -201,14 +262,17 @@ def run_silver(spark, args, logger):
     }
 
     covered_months = {
-        row.month_key for row in calendar_periods
+        row.month_key
+        for row in calendar_periods
     }
 
     missing_years = {
-        row.fiscal_year for row in calendar_periods
+        row.fiscal_year
+        for row in calendar_periods
     } - configured_years
 
     if set(pending_months) - covered_months or missing_years:
+
         raise ValueError(
             "Extend the fiscal calendar or Silver fiscal-year/FX "
             f"configuration before processing: "
@@ -216,21 +280,30 @@ def run_silver(spark, args, logger):
             f"missing months={sorted(set(pending_months) - covered_months)}"
         )
 
-    # Protect existing tables before performing incremental writes.
+    # Protect existing external tables.
     check_external_target(
-        spark, args.silver_table, args.silver_path
+        spark,
+        args.silver_table,
+        args.silver_path,
     )
 
     check_external_target(
-        spark, args.quarantine_table, args.quarantine_path
+        spark,
+        args.quarantine_table,
+        args.quarantine_path,
     )
 
-    # Load shared reference tables.
-    logger.info("Reading campaign and province-banner references")
+    logger.info(
+        "Reading campaign and province-banner references"
+    )
 
-    campaign_master = spark.table(args.campaign_table)
+    campaign_master = spark.table(
+        args.campaign_table
+    )
 
-    province_banner = spark.table(args.province_banner_table)
+    province_banner = spark.table(
+        args.province_banner_table
+    )
 
     silver_total = 0
     quarantine_total = 0
@@ -240,10 +313,12 @@ def run_silver(spark, args, logger):
         month = batch.batch_key
 
         logger.info(
-            "Processing %s monthly batch %s", args.source, month
+            "Processing %s monthly batch %s",
+            args.source,
+            month,
         )
 
-        # Read only the Bronze file recorded in the incremental tracker.
+        # Read the exact Bronze file recorded in the ingestion tracker.
         raw = read_media_csv(
             spark,
             batch.bronze_file,
@@ -251,30 +326,55 @@ def run_silver(spark, args, logger):
             platform=module.PLATFORM,
         )
 
-        logger.info("Read Bronze file %s", batch.bronze_file)
+        logger.info(
+            "Read Bronze file %s",
+            batch.bronze_file,
+        )
+
+        # Attach the expected month before cleaning and quarantine.
+        raw = raw.withColumn(
+            "source_batch_key",
+            F.lit(month),
+        )
 
         # Reuse the existing platform-specific cleaning function.
         silver, quarantine = clean(
-            raw, campaign_master, province_banner
+            raw,
+            campaign_master,
+            province_banner,
         )
 
-        logger.info("Cleaning completed for batch %s", month)
+        logger.info(
+            "Cleaning completed for batch %s",
+            month,
+        )
 
-        # Retain the source month for targeted incremental replacement.
-        silver = silver.withColumn(
-            "source_batch_key", F.lit(month)
-        ).cache()
+        # Retain the source month and preserve the existing column order.
+        silver = (
+            silver.drop("source_batch_key")
+            .withColumn(
+                "source_batch_key",
+                F.lit(month),
+            )
+            .cache()
+        )
 
-        quarantine = quarantine.withColumn(
-            "source_batch_key", F.lit(month)
-        ).cache()
+        quarantine = (
+            quarantine.drop("source_batch_key")
+            .withColumn(
+                "source_batch_key",
+                F.lit(month),
+            )
+            .cache()
+        )
 
         try:
 
             silver_count = silver.count()
+
             quarantine_count = quarantine.count()
 
-            # Prevent valid records from being stored under the wrong month.
+            # Protect Silver from any records that bypass month quarantine.
             if silver.filter(
                 F.date_format("spend_date", "yyyy_MM") != month
             ).take(1):
@@ -283,46 +383,47 @@ def run_silver(spark, args, logger):
                     f"Valid spend dates fall outside monthly batch {month}"
                 )
 
-            # Preserve the existing Google Ads checks at monthly scope.
-            if args.source == "google_ads":
+            # Retain the existing Google Ads empty-Silver check.
+            if (
+                args.source == "google_ads"
+                and not silver_count
+                and quarantine_count
+            ):
 
-                if quarantine.filter(
-                    F.col("fiscal_year").isNotNull()
-                    & (F.date_format("spend_date", "yyyy_MM") != month)
-                ).take(1):
+                raise ValueError(
+                    f"No valid Google Ads Silver rows in batch {month}"
+                )
 
-                    raise ValueError(
-                        f"Unexpected month in Google Ads batch {month}"
-                    )
+            # Preserve record ID uniqueness across historical batches.
+            if (
+                spark.catalog.tableExists(args.silver_table)
+                and silver_count
+            ):
 
-                if not silver_count and quarantine_count:
-
-                    raise ValueError(
-                        f"No valid Google Ads Silver rows in batch {month}"
-                    )
-
-            # Preserve record ID uniqueness across historical monthly batches.
-            if spark.catalog.tableExists(
-                args.silver_table
-            ) and silver_count:
-
-                keys = ["source_platform", "source_record_id"]
+                keys = [
+                    "source_platform",
+                    "source_record_id",
+                ]
 
                 historical = (
                     spark.table(args.silver_table)
-                    .filter(F.col("source_batch_key") != month)
+                    .filter(
+                        F.col("source_batch_key") != month
+                    )
                     .select(*keys)
                 )
 
                 if silver.select(*keys).join(
-                    historical, keys, "inner"
+                    historical,
+                    keys,
+                    "inner",
                 ).take(1):
 
                     raise ValueError(
                         f"Record IDs already exist in another batch: {month}"
                     )
 
-            # Write valid Silver records.
+            # Write accepted Silver records.
             logger.info(
                 "Writing %s Silver rows for %s to %s",
                 silver_count,
@@ -340,7 +441,7 @@ def run_silver(spark, args, logger):
                 partition=True,
             )
 
-            # Write quarantine records.
+            # Write rejected records with their quarantine reasons.
             logger.info(
                 "Writing %s quarantine rows for %s to %s",
                 quarantine_count,
@@ -357,19 +458,27 @@ def run_silver(spark, args, logger):
                 quarantine_count,
             )
 
-            # Update the tracker only after both writes succeed.
+            # Update the tracker after both tables are written.
             mark_silver_ready(
-                spark, args.state_table, args.source, batch
+                spark,
+                args.state_table,
+                args.source,
+                batch,
             )
 
-            logger.info("Batch %s marked SILVER_READY", month)
+            logger.info(
+                "Batch %s marked SILVER_READY",
+                month,
+            )
 
             silver_total += silver_count
+
             quarantine_total += quarantine_count
 
         finally:
 
             silver.unpersist()
+
             quarantine.unpersist()
 
     return silver_total, quarantine_total
@@ -378,35 +487,69 @@ def run_silver(spark, args, logger):
 def main():
     """Run incremental Silver using Databricks workflow parameters."""
 
-    parser = argparse.ArgumentParser(description=__doc__)
-
-    parser.add_argument(
-        "--source", choices=SOURCE_IDS, required=True
+    parser = argparse.ArgumentParser(
+        description=__doc__
     )
 
-    parser.add_argument("--state-table", required=True)
+    parser.add_argument(
+        "--source",
+        choices=SOURCE_IDS,
+        required=True,
+    )
+
+    parser.add_argument(
+        "--state-table",
+        required=True,
+    )
 
     parser.add_argument(
         "--calendar-table",
         default="test_geo.reference.fiscal_calendar",
     )
 
-    parser.add_argument("--campaign-table", required=True)
-    parser.add_argument("--province-banner-table", required=True)
+    parser.add_argument(
+        "--campaign-table",
+        required=True,
+    )
 
-    parser.add_argument("--silver-table", required=True)
-    parser.add_argument("--silver-path", required=True)
+    parser.add_argument(
+        "--province-banner-table",
+        required=True,
+    )
 
-    parser.add_argument("--quarantine-table", required=True)
-    parser.add_argument("--quarantine-path", required=True)
+    parser.add_argument(
+        "--silver-table",
+        required=True,
+    )
 
-    parser.add_argument("--audit-table")
+    parser.add_argument(
+        "--silver-path",
+        required=True,
+    )
+
+    parser.add_argument(
+        "--quarantine-table",
+        required=True,
+    )
+
+    parser.add_argument(
+        "--quarantine-path",
+        required=True,
+    )
+
+    parser.add_argument(
+        "--audit-table",
+    )
 
     args = parser.parse_args()
 
     task = f"clean_{args.source}"
 
-    logger = get_logger(PIPELINE, LAYER, task)
+    logger = get_logger(
+        PIPELINE,
+        LAYER,
+        task,
+    )
 
     spark = SparkSession.builder.appName(
         f"Media Silver - {args.source}"
@@ -415,15 +558,19 @@ def main():
     try:
 
         logger.info(
-            "Starting monthly incremental Silver for %s", args.source
+            "Starting monthly incremental Silver for %s",
+            args.source,
         )
 
         spark.conf.set(
-            "spark.sql.legacy.timeParserPolicy", "CORRECTED"
+            "spark.sql.legacy.timeParserPolicy",
+            "CORRECTED",
         )
 
         silver_count, quarantine_count = run_silver(
-            spark, args, logger
+            spark,
+            args,
+            logger,
         )
 
         message = (
@@ -433,7 +580,7 @@ def main():
 
         logger.info(message)
 
-        # Record successful Silver task execution.
+        # Audit successful task execution.
         if args.audit_table:
 
             write_audit(
@@ -450,10 +597,11 @@ def main():
     except Exception as error:
 
         logger.exception(
-            "Silver processing failed for %s", args.source
+            "Silver processing failed for %s",
+            args.source,
         )
 
-        # Record failure without masking the original task error.
+        # Audit failure without masking the original exception.
         if args.audit_table:
 
             try:
@@ -471,7 +619,9 @@ def main():
 
             except Exception:
 
-                logger.exception("Could not write failure audit")
+                logger.exception(
+                    "Could not write failure audit"
+                )
 
         raise
 
