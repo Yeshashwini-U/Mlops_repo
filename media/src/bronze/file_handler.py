@@ -165,10 +165,11 @@ def discover_files(
     pattern: str,
     infer_batch=None,
 ) -> dict[str, SourceFile]:
-    """Identify one valid CSV file per configured ingestion batch.
+    """Identify one valid CSV per month and verify filename/content agreement.
 
-    When infer_batch is supplied, files that do not follow the naming
-    pattern are assigned the batch derived from their contents.
+    A configured filename is the primary batch identifier, but its contents
+    are still checked to prevent a misleading filename from misrouting data.
+    Nonstandard filenames use the content-derived month as a fallback.
     """
 
     compiled = re.compile(pattern, re.IGNORECASE)
@@ -179,22 +180,47 @@ def discover_files(
         if entry.isDir() or not entry.name.lower().endswith(".csv"):
             continue
 
-        match = compiled.fullmatch(entry.name)
-
-        if match is None and infer_batch is None:
-            raise ValueError(
-                f"Unexpected source filename: {entry.name}"
-            )
-
         if entry.size <= 0:
+            raise ValueError(f"Empty source file: {entry.name}")
+
+        match = compiled.fullmatch(entry.name)
+        filename_batch = match.group("batch") if match else None
+
+        if filename_batch is not None and not re.fullmatch(
+            r"[0-9]{4}_(?:0[1-9]|1[0-2])", filename_batch
+        ):
             raise ValueError(
-                f"Empty source file: {entry.name}"
+                f"Invalid reporting month in filename {entry.name}: "
+                f"{filename_batch}"
             )
 
-        if match is None:
-            batch = infer_batch(entry)
+        if infer_batch is None:
+            if filename_batch is None:
+                raise ValueError(
+                    f"Unexpected source filename: {entry.name}"
+                )
+            # Kept for callers that only need filename discovery. The
+            # production ingestion runner always supplies content validation.
+            batch = filename_batch
         else:
-            batch = match.group("batch")
+            content_batch = infer_batch(entry)
+
+            if not isinstance(content_batch, str) or not re.fullmatch(
+                r"[0-9]{4}_(?:0[1-9]|1[0-2])", content_batch
+            ):
+                raise ValueError(
+                    f"Invalid reporting month inferred from {entry.name}: "
+                    f"{content_batch!r}"
+                )
+
+            if filename_batch is not None and filename_batch != content_batch:
+                raise ValueError(
+                    f"Filename/content batch mismatch for {entry.name}: "
+                    f"filename says {filename_batch}, content says "
+                    f"{content_batch}"
+                )
+
+            batch = filename_batch or content_batch
 
         if batch in files:
             raise ValueError(
@@ -202,17 +228,19 @@ def discover_files(
                 f"{files[batch].path}, {entry.path}"
             )
 
+        inferred = filename_batch is None
         files[batch] = SourceFile(
-            batch,
-            entry.path,
-            entry.name,
-            entry.size,
-            inferred=match is None,
+            batch=batch,
+            path=entry.path,
+            name=entry.name,
+            size=entry.size,
+            inferred=inferred,
         )
 
         logger.info(
-            "Discovered batch %s file: %s",
+            "Discovered batch %s from %s: %s",
             batch,
+            "file contents" if inferred else "verified filename",
             entry.name,
         )
 

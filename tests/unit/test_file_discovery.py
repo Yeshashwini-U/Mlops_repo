@@ -45,15 +45,33 @@ def entry(name: str, size: int = 10) -> SimpleNamespace:
 
 
 class DiscoverFilesTest(unittest.TestCase):
-    def test_standard_filename_skips_content_inference(self) -> None:
-        def infer_batch(_):
-            raise AssertionError("Content inference should not run")
-
+    def test_standard_filename_is_checked_against_content(self) -> None:
         files = discover_files(
-            [entry("Meta_2023_07.csv")], META_PATTERN, infer_batch
+            [entry("Meta_2023_07.csv")],
+            META_PATTERN,
+            lambda _: "2023_07",
         )
 
         self.assertEqual(list(files), ["2023_07"])
+        self.assertFalse(files["2023_07"].inferred)
+
+    def test_standard_filename_content_mismatch_is_rejected(self) -> None:
+        with self.assertRaisesRegex(
+            ValueError, "Filename/content batch mismatch"
+        ):
+            discover_files(
+                [entry("Meta_2023_10.csv")],
+                META_PATTERN,
+                lambda _: "2023_11",
+            )
+
+    def test_invalid_inferred_month_is_rejected(self) -> None:
+        with self.assertRaisesRegex(ValueError, "Invalid reporting month"):
+            discover_files(
+                [entry("export.csv")],
+                META_PATTERN,
+                lambda _: "2023_13",
+            )
 
     def test_other_filename_uses_inferred_batch(self) -> None:
         config, _ = load_config(DEFAULT_CONFIG, "meta")

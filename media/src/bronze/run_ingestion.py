@@ -325,14 +325,23 @@ def _process_source(spark, fs, args, hash_file, logger):
             # Calculate checksum only for files requiring ingestion.
             checksum = hash_file(source.path)
 
-            # Confirm an inferred batch still matches the hashed contents.
-            if source.inferred and (
-                infer_batch_from_content(spark, args.source, source.path)
-                != batch
-                or hash_file(source.path) != checksum
-            ):
+            # Revalidate the month against the exact file version being
+            # checksummed. This applies to standard and nonstandard names:
+            # standard names must agree with content; inferred names must
+            # continue to resolve to the same batch.
+            verified_batch = infer_batch_from_content(
+                spark, args.source, source.path
+            )
+            if verified_batch != batch:
                 raise ValueError(
-                    f"Source file changed after batch inference: {source.name}"
+                    f"Source filename/content batch mismatch or file changed "
+                    f"before ingestion: {source.name} (expected {batch}, "
+                    f"found {verified_batch})"
+                )
+
+            if hash_file(source.path) != checksum:
+                raise ValueError(
+                    f"Source file changed while validating batch: {source.name}"
                 )
 
             state_args = (
